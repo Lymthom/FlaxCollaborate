@@ -1,12 +1,16 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using FlaxCollaborate.Networking;
 using FlaxCollaborate.Protocol;
 using FlaxEditor;
+using FlaxEditor.CustomEditors;
 using FlaxEditor.Gizmo;
 using FlaxEditor.SceneGraph;
+using FlaxEditor.SceneGraph.Actors;
+using FlaxEditor.SceneGraph.GUI;
 using FlaxEngine;
 using FlaxEngine.Json;
 using FlaxEngine.Utilities;
@@ -21,22 +25,36 @@ namespace FlaxCollaborate.Sync
     public sealed class SceneSyncController
     {
         private const long LiveTransformIntervalMs = 33; // ~30 Hz
+        private const long LiveInspectorIntervalMs = 100; // ~10 Hz
+        private const int MaxJsonCacheEntries = 512;
+
+        private static readonly MethodInfo _onSplineEditedMethod =
+            typeof(SplineNode).GetMethod("OnSplineEdited", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly MethodInfo _cacheTextColorMethod =
+            typeof(ActorTreeNode).GetMethod("CacheTextColor", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
         private ICollaborateSession _session;
         private bool _attached;
         private bool _isApplyingRemote;
         private bool _wasInPlayMode;
+        private bool _pendingInspectorSync;
 
         private readonly HashSet<Actor> _pendingCreatedActors = new HashSet<Actor>();
         private readonly HashSet<Guid> _pendingDeletedActors = new HashSet<Guid>();
+        private readonly HashSet<Actor> _pendingDeferredParentChanges = new HashSet<Actor>();
         private readonly Queue<Packet> _playModeBacklog = new Queue<Packet>();
 
         private readonly Dictionary<Actor, Transform> _lockedDragRevertTransforms = new Dictionary<Actor, Transform>();
         private readonly List<Guid> _acquiredDragLocks = new List<Guid>();
         private readonly List<MissingAssetRecord> _trackedMissingAssets = new List<MissingAssetRecord>();
+        private readonly Dictionary<Guid, string> _lastSyncedActorJson = new Dictionary<Guid, string>();
+        private readonly Dictionary<Guid, string> _lastSyncedScriptJson = new Dictionary<Guid, string>();
         private long _lastTransformBroadcastMs;
+        private long _lastInspectorBroadcastMs;
+        private long _lastChildNodeBroadcastMs;
 
         private TransformGizmo _hookedGizmo;
+        private CustomEditorPresenter _hookedPresenter;
 
         /// <summary>
         /// Gets the missing local asset references recorded from incoming remote packets.
@@ -57,6 +75,8 @@ namespace FlaxCollaborate.Sync
             !IsInPlayMode() &&
             _pendingCreatedActors.Count == 0 &&
             _pendingDeletedActors.Count == 0 &&
+            _pendingDeferredParentChanges.Count == 0 &&
+            !_pendingInspectorSync &&
             _acquiredDragLocks.Count == 0;
 
         /// <summary>
@@ -97,6 +117,8 @@ namespace FlaxCollaborate.Sync
             Editor.Instance.SceneEditing.SelectionChanged += OnSelectionChanged;
             Editor.Instance.StateMachine.StateChanged += OnEditorStateChanged;
 
+            HookPropertiesPresenter();
+            SeedSelectedInspectorJsonCache();
             HookTransformGizmo();
         }
 
@@ -131,15 +153,48 @@ namespace FlaxCollaborate.Sync
                 Editor.Instance.StateMachine.StateChanged -= OnEditorStateChanged;
             }
 
+            UnhookPropertiesPresenter();
             UnhookTransformGizmo();
 
             _pendingCreatedActors.Clear();
             _pendingDeletedActors.Clear();
+            _pendingDeferredParentChanges.Clear();
             _playModeBacklog.Clear();
             _lockedDragRevertTransforms.Clear();
             _acquiredDragLocks.Clear();
             _trackedMissingAssets.Clear();
+            _lastSyncedActorJson.Clear();
+            _lastSyncedScriptJson.Clear();
+            _pendingInspectorSync = false;
             _session = null;
+        }
+
+        private void HookPropertiesPresenter()
+        {
+            var presenter = Editor.Instance?.Windows?.PropertiesWin?.Presenter;
+            if (presenter == null || presenter == _hookedPresenter)
+                return;
+
+            UnhookPropertiesPresenter();
+            _hookedPresenter = presenter;
+            _hookedPresenter.Modified += OnPresenterModified;
+        }
+
+        private void UnhookPropertiesPresenter()
+        {
+            if (_hookedPresenter == null)
+                return;
+
+            _hookedPresenter.Modified -= OnPresenterModified;
+            _hookedPresenter = null;
+        }
+
+        private void TrimJsonCachesIfNeeded()
+        {
+            if (_lastSyncedActorJson.Count > MaxJsonCacheEntries)
+                _lastSyncedActorJson.Clear();
+            if (_lastSyncedScriptJson.Count > MaxJsonCacheEntries)
+                _lastSyncedScriptJson.Clear();
         }
 
         private void HookTransformGizmo()
@@ -190,10 +245,34 @@ namespace FlaxCollaborate.Sync
             _pendingCreatedActors.Add(actor);
         }
 
+        private bool IsPendingCreatedOrDescendant(Actor actor)
+        {
+            Actor cur = actor;
+            while (cur != null && !(cur is Scene))
+            {
+                if (_pendingCreatedActors.Contains(cur))
+                    return true;
+                cur = cur.Parent;
+            }
+            return false;
+        }
+
         private void OnActorDeleted(Actor actor)
         {
             if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene)
                 return;
+
+            _lastSyncedActorJson.Remove(actor.ID);
+            _pendingDeferredParentChanges.Remove(actor);
+            Script[] scripts = actor.Scripts;
+            if (scripts != null)
+            {
+                for (int i = 0; i < scripts.Length; i++)
+                {
+                    if (scripts[i] != null)
+                        _lastSyncedScriptJson.Remove(scripts[i].ID);
+                }
+            }
 
             if (!_pendingCreatedActors.Remove(actor))
                 _pendingDeletedActors.Add(actor.ID);
@@ -204,18 +283,110 @@ namespace FlaxCollaborate.Sync
             if (ShouldIgnoreLocalEvents())
                 return;
 
+            if (_hookedPresenter == null)
+                HookPropertiesPresenter();
+            if (_hookedGizmo == null)
+                HookTransformGizmo();
+
+            if (_pendingDeletedActors.Count > 0 && _pendingDeferredParentChanges.Count > 0)
+            {
+                foreach (Actor child in _pendingDeferredParentChanges)
+                {
+                    if (child == null || !child || child is Scene || _pendingDeletedActors.Contains(child.ID) || child.Scene == null)
+                        continue;
+
+                    _session.SendPacket(new ActorParentChangedPacket
+                    {
+                        ActorId = child.ID,
+                        NewParentId = child.Scene.ID,
+                        NewOrderInParent = child.OrderInParent,
+                        LocalTransform = FlaxSerializationBridge.ToNet(child.LocalTransform)
+                    });
+                }
+            }
+
+            if (_pendingDeletedActors.Count > 0)
+            {
+                Guid[] deleted = _pendingDeletedActors.ToArray();
+                _pendingDeletedActors.Clear();
+
+                _session.SendPacket(new ActorDeletedPacket
+                {
+                    ActorIds = deleted
+                });
+            }
+
+            HashSet<Actor> createdSet = null;
             if (_pendingCreatedActors.Count > 0)
             {
+                createdSet = new HashSet<Actor>(_pendingCreatedActors);
                 var roots = FilterTopLevelActors(_pendingCreatedActors);
                 _pendingCreatedActors.Clear();
 
+                var detached = new List<(Actor Child, Actor OrigParent, int OrigOrder, Transform OrigLocalTransform)>();
                 for (int i = 0; i < roots.Count; i++)
                 {
                     Actor root = roots[i];
-                    if (root == null || !root)
+                    if (root == null || !root || root is Scene)
                         continue;
 
-                    byte[] bytes = Actor.ToBytes(new[] { root });
+                    detached.Clear();
+                    if (_pendingDeferredParentChanges.Count > 0)
+                    {
+                        foreach (Actor child in _pendingDeferredParentChanges)
+                        {
+                            if (child == null || !child || child is Scene || createdSet.Contains(child))
+                                continue;
+
+                            bool isUnderRoot = false;
+                            Actor p = child.Parent;
+                            while (p != null && !(p is Scene))
+                            {
+                                if (p == root)
+                                {
+                                    isUnderRoot = true;
+                                    break;
+                                }
+                                p = p.Parent;
+                            }
+
+                            if (isUnderRoot)
+                                detached.Add((child, child.Parent, child.OrderInParent, child.LocalTransform));
+                        }
+                    }
+
+                    byte[] bytes = null;
+                    if (detached.Count > 0)
+                    {
+                        bool prevApplying = _isApplyingRemote;
+                        _isApplyingRemote = true;
+                        try
+                        {
+                            for (int d = 0; d < detached.Count; d++)
+                                detached[d].Child.SetParent(root.Parent, false, false);
+
+                            bytes = Actor.ToBytes(new[] { root });
+                        }
+                        finally
+                        {
+                            for (int d = detached.Count - 1; d >= 0; d--)
+                            {
+                                var item = detached[d];
+                                if (item.Child != null && item.Child && item.OrigParent != null && item.OrigParent)
+                                {
+                                    item.Child.SetParent(item.OrigParent, false, false);
+                                    item.Child.OrderInParent = item.OrigOrder;
+                                    item.Child.LocalTransform = item.OrigLocalTransform;
+                                }
+                            }
+                            _isApplyingRemote = prevApplying;
+                        }
+                    }
+                    else
+                    {
+                        bytes = Actor.ToBytes(new[] { root });
+                    }
+
                     if (bytes == null || bytes.Length == 0)
                         continue;
 
@@ -231,15 +402,36 @@ namespace FlaxCollaborate.Sync
                 }
             }
 
-            if (_pendingDeletedActors.Count > 0)
+            if (_pendingDeferredParentChanges.Count > 0)
             {
-                Guid[] deleted = _pendingDeletedActors.ToArray();
-                _pendingDeletedActors.Clear();
-
-                _session.SendPacket(new ActorDeletedPacket
+                foreach (Actor actor in _pendingDeferredParentChanges)
                 {
-                    ActorIds = deleted
-                });
+                    if (actor == null || !actor || actor is Scene ||
+                        _pendingDeletedActors.Contains(actor.ID) ||
+                        (createdSet != null && createdSet.Contains(actor)))
+                        continue;
+
+                    Guid newParentId = actor.Parent != null ? actor.Parent.ID : Guid.Empty;
+                    _session.SendPacket(new ActorParentChangedPacket
+                    {
+                        ActorId = actor.ID,
+                        NewParentId = newParentId,
+                        NewOrderInParent = actor.OrderInParent,
+                        LocalTransform = FlaxSerializationBridge.ToNet(actor.LocalTransform)
+                    });
+                }
+                _pendingDeferredParentChanges.Clear();
+            }
+
+            if (_pendingInspectorSync)
+            {
+                long now = Environment.TickCount64;
+                if (now - _lastInspectorBroadcastMs >= LiveInspectorIntervalMs)
+                {
+                    _pendingInspectorSync = false;
+                    _lastInspectorBroadcastMs = now;
+                    BroadcastInspectorSelection();
+                }
             }
         }
 
@@ -274,6 +466,12 @@ namespace FlaxCollaborate.Sync
             if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene || _pendingCreatedActors.Contains(actor))
                 return;
 
+            if (IsPendingCreatedOrDescendant(actor.Parent))
+            {
+                _pendingDeferredParentChanges.Add(actor);
+                return;
+            }
+
             Guid newParentId = actor.Parent != null ? actor.Parent.ID : Guid.Empty;
             _session.SendPacket(new ActorParentChangedPacket
             {
@@ -286,7 +484,8 @@ namespace FlaxCollaborate.Sync
 
         private void OnActorOrderInParentChanged(Actor actor)
         {
-            if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene || _pendingCreatedActors.Contains(actor))
+            if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene ||
+                IsPendingCreatedOrDescendant(actor) || _pendingDeferredParentChanges.Contains(actor))
                 return;
 
             _session.SendPacket(new ActorOrderChangedPacket
@@ -298,7 +497,7 @@ namespace FlaxCollaborate.Sync
 
         private void OnActorNameChanged(Actor actor)
         {
-            if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene || _pendingCreatedActors.Contains(actor))
+            if (ShouldIgnoreLocalEvents() || actor == null || IsPendingCreatedOrDescendant(actor))
                 return;
 
             _session.SendPacket(new ActorNameChangedPacket
@@ -310,7 +509,7 @@ namespace FlaxCollaborate.Sync
 
         private void OnActorActiveChanged(Actor actor)
         {
-            if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene || _pendingCreatedActors.Contains(actor))
+            if (ShouldIgnoreLocalEvents() || actor == null || actor is Scene || IsPendingCreatedOrDescendant(actor))
                 return;
 
             _session.SendPacket(new ActorActiveChangedPacket
@@ -360,10 +559,209 @@ namespace FlaxCollaborate.Sync
             });
         }
 
+        private void OnPresenterModified()
+        {
+            if (ShouldIgnoreLocalEvents())
+                return;
+
+            _pendingInspectorSync = true;
+        }
+
+        private void BroadcastInspectorSelection()
+        {
+            var selection = (_hookedPresenter ?? Editor.Instance?.Windows?.PropertiesWin?.Presenter)?.Selection;
+            if (selection == null || selection.Count == 0)
+                return;
+
+            var visitedActors = new HashSet<Guid>();
+            var visitedScripts = new HashSet<Guid>();
+            for (int i = 0; i < selection.Count; i++)
+            {
+                if (!TryResolveSceneObject(selection[i], out Actor actor, out Script script))
+                    continue;
+
+                if (actor != null && actor && !IsPendingCreatedOrDescendant(actor) && visitedActors.Add(actor.ID))
+                {
+                    if (!(actor is Terrain) && !(actor is Foliage))
+                        BroadcastActorPropertiesFromDiffCache(actor);
+
+                    Script[] scripts = actor.Scripts;
+                    if (scripts != null)
+                    {
+                        for (int j = 0; j < scripts.Length; j++)
+                        {
+                            Script s = scripts[j];
+                            if (s != null && s && s.Actor != null && visitedScripts.Add(s.ID))
+                                BroadcastScriptPropertiesFromDiffCache(s);
+                        }
+                    }
+                }
+                else if (script != null && script && script.Actor != null && !IsPendingCreatedOrDescendant(script.Actor) && visitedScripts.Add(script.ID))
+                {
+                    BroadcastScriptPropertiesFromDiffCache(script);
+                }
+            }
+        }
+
+        private void SeedSelectedInspectorJsonCache()
+        {
+            var presenterSelection = (_hookedPresenter ?? Editor.Instance?.Windows?.PropertiesWin?.Presenter)?.Selection;
+            var sceneSelection = Editor.Instance?.SceneEditing?.Selection;
+            SeedJsonCacheFromList(sceneSelection);
+            SeedJsonCacheFromList(presenterSelection);
+            TrimJsonCachesIfNeeded();
+        }
+
+        private void SeedJsonCacheFromList(IList items)
+        {
+            if (items == null)
+                return;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!TryResolveSceneObject(items[i], out Actor actor, out Script script))
+                    continue;
+
+                if (actor != null && actor && !IsPendingCreatedOrDescendant(actor))
+                {
+                    if (!(actor is Terrain) && !(actor is Foliage) && !_lastSyncedActorJson.ContainsKey(actor.ID))
+                        _lastSyncedActorJson[actor.ID] = actor.ToJson();
+
+                    Script[] scripts = actor.Scripts;
+                    if (scripts != null)
+                    {
+                        for (int j = 0; j < scripts.Length; j++)
+                        {
+                            Script s = scripts[j];
+                            if (s != null && s && !_lastSyncedScriptJson.ContainsKey(s.ID))
+                                _lastSyncedScriptJson[s.ID] = JsonSerializer.Serialize(s);
+                        }
+                    }
+                }
+                else if (script != null && script && script.Actor != null && !IsPendingCreatedOrDescendant(script.Actor))
+                {
+                    if (!_lastSyncedScriptJson.ContainsKey(script.ID))
+                        _lastSyncedScriptJson[script.ID] = JsonSerializer.Serialize(script);
+                }
+            }
+        }
+
+        private void BroadcastActorPropertiesFromDiffCache(Actor actor)
+        {
+            string fullJson = actor.ToJson();
+            bool isPartial = false;
+            string patchJson = fullJson;
+
+            if (_lastSyncedActorJson.TryGetValue(actor.ID, out string prevJson))
+            {
+                if (string.Equals(prevJson, fullJson, StringComparison.Ordinal))
+                    return;
+
+                patchJson = BuildJsonObjectDiff(prevJson, fullJson, out isPartial, out bool hasChanges);
+                if (!hasChanges)
+                {
+                    _lastSyncedActorJson[actor.ID] = fullJson;
+                    TrimJsonCachesIfNeeded();
+                    return;
+                }
+            }
+
+            _lastSyncedActorJson[actor.ID] = fullJson;
+            TrimJsonCachesIfNeeded();
+
+            _session.SendPacket(new ActorPropertiesPacket
+            {
+                ActorId = actor.ID,
+                ActorJson = patchJson,
+                Name = actor.Name ?? string.Empty,
+                IsActive = actor.IsActive,
+                LocalTransform = FlaxSerializationBridge.ToNet(actor.LocalTransform),
+                IsPartialPatch = isPartial
+            });
+        }
+
+        private void BroadcastScriptPropertiesFromDiffCache(Script script)
+        {
+            string fullJson = JsonSerializer.Serialize(script);
+            bool isPartial = false;
+            string patchJson = fullJson;
+
+            if (_lastSyncedScriptJson.TryGetValue(script.ID, out string prevJson))
+            {
+                if (string.Equals(prevJson, fullJson, StringComparison.Ordinal))
+                    return;
+
+                patchJson = BuildJsonObjectDiff(prevJson, fullJson, out isPartial, out bool hasChanges);
+                if (!hasChanges)
+                {
+                    _lastSyncedScriptJson[script.ID] = fullJson;
+                    TrimJsonCachesIfNeeded();
+                    return;
+                }
+            }
+
+            _lastSyncedScriptJson[script.ID] = fullJson;
+            TrimJsonCachesIfNeeded();
+
+            _session.SendPacket(new ScriptPropertiesPacket
+            {
+                ActorId = script.Actor.ID,
+                ScriptId = script.ID,
+                Enabled = script.Enabled,
+                OrderInParent = script.OrderInParent,
+                ScriptJson = patchJson,
+                IsPartialPatch = isPartial
+            });
+        }
+
+        private static string BuildJsonObjectDiff(string prevJson, string fullJson, out bool isPartial, out bool hasChanges)
+        {
+            isPartial = false;
+            hasChanges = true;
+            if (string.IsNullOrEmpty(prevJson) || string.IsNullOrEmpty(fullJson))
+                return fullJson;
+
+            try
+            {
+                JObject prev = JObject.Parse(prevJson);
+                JObject curr = JObject.Parse(fullJson);
+
+                foreach (JProperty p in prev.Properties())
+                {
+                    if (!curr.ContainsKey(p.Name))
+                        return fullJson;
+                }
+
+                var patch = new JObject();
+                foreach (JProperty p in curr.Properties())
+                {
+                    if (!prev.TryGetValue(p.Name, StringComparison.Ordinal, out JToken oldVal) || !JToken.DeepEquals(oldVal, p.Value))
+                        patch[p.Name] = p.Value;
+                }
+
+                if (patch.Count == 0)
+                {
+                    hasChanges = false;
+                    return null;
+                }
+
+                isPartial = true;
+                return patch.ToString(Newtonsoft.Json.Formatting.None);
+            }
+            catch
+            {
+                isPartial = false;
+                hasChanges = true;
+                return fullJson;
+            }
+        }
+
         private void OnSelectionChanged()
         {
             if (_session == null || !_session.IsRunning || IsInPlayMode())
                 return;
+
+            SeedSelectedInspectorJsonCache();
 
             var selection = Editor.Instance.SceneEditing.Selection;
             var ids = new List<Guid>(selection.Count);
@@ -433,11 +831,13 @@ namespace FlaxCollaborate.Sync
             _lastTransformBroadcastMs = 0;
 
             var unlockedIds = new List<Guid>();
+            var seen = new HashSet<Guid>();
             var selectedParents = _hookedGizmo.SelectedParents;
             for (int i = 0; i < selectedParents.Count; i++)
             {
-                Actor actor = Level.FindActor(selectedParents[i].ID);
-                if (actor == null || actor is Scene)
+                if (!TryResolveSceneObject(selectedParents[i], out Actor actor, out _) || actor == null || !actor || actor is Scene)
+                    continue;
+                if (!seen.Add(actor.ID))
                     continue;
 
                 if (_session.TryGetLockOwner(actor.ID, out int ownerId) && ownerId != _session.LocalUser.Id)
@@ -546,11 +946,31 @@ namespace FlaxCollaborate.Sync
             var selectedParents = _hookedGizmo.SelectedParents;
             var ids = new List<Guid>(selectedParents.Count);
             var transforms = new List<NetTransform>(selectedParents.Count);
+            var seen = new HashSet<Guid>();
+            HashSet<Actor> childOwners = null;
 
             for (int i = 0; i < selectedParents.Count; i++)
             {
-                Actor actor = Level.FindActor(selectedParents[i].ID);
-                if (actor == null || actor is Scene || _lockedDragRevertTransforms.ContainsKey(actor))
+                SceneGraphNode node = selectedParents[i];
+                if (node is ActorChildNode || node is FoliageInstanceNode)
+                {
+                    if (!TryResolveSceneObject(node, out Actor owner, out _) ||
+                        owner == null || !owner || owner is Scene ||
+                        _lockedDragRevertTransforms.ContainsKey(owner))
+                        continue;
+
+                    if (owner is Foliage && !isFinal)
+                        continue;
+
+                    childOwners ??= new HashSet<Actor>();
+                    childOwners.Add(owner);
+                    continue;
+                }
+
+                if (!TryResolveSceneObject(node, out Actor actor, out _) ||
+                    actor == null || !actor || actor is Scene ||
+                    !seen.Add(actor.ID) ||
+                    _lockedDragRevertTransforms.ContainsKey(actor))
                     continue;
 
                 ids.Add(actor.ID);
@@ -566,6 +986,17 @@ namespace FlaxCollaborate.Sync
                     IsFinal = isFinal
                 });
             }
+
+            if (childOwners != null && childOwners.Count > 0)
+            {
+                long now = Environment.TickCount64;
+                if (isFinal || (now - _lastChildNodeBroadcastMs >= LiveInspectorIntervalMs))
+                {
+                    _lastChildNodeBroadcastMs = now;
+                    foreach (Actor owner in childOwners)
+                        BroadcastActorProperties(owner);
+                }
+            }
         }
 
         #endregion
@@ -578,6 +1009,7 @@ namespace FlaxCollaborate.Sync
                 return;
 
             BroadcastUndoAction(action);
+            _pendingInspectorSync = false;
         }
 
         private void BroadcastUndoAction(IUndoAction action)
@@ -603,17 +1035,30 @@ namespace FlaxCollaborate.Sync
 
                 var ids = new List<Guid>(selection.Length);
                 var transforms = new List<NetTransform>(selection.Length);
+                var seenTransformActors = new HashSet<Guid>();
+                var seenChildEditActors = new HashSet<Guid>();
+
                 for (int i = 0; i < selection.Length; i++)
                 {
-                    if (selection[i] == null)
+                    var node = selection[i];
+                    if (node == null)
                         continue;
 
-                    Actor actor = Level.FindActor(selection[i].ID);
-                    if (actor == null || actor is Scene)
+                    if (!TryResolveSceneObject(node, out Actor actor, out _) || actor == null || !actor || actor is Scene)
                         continue;
 
-                    ids.Add(actor.ID);
-                    transforms.Add(FlaxSerializationBridge.ToNet(actor.LocalTransform));
+                    if (node is ActorNode)
+                    {
+                        if (seenTransformActors.Add(actor.ID))
+                        {
+                            ids.Add(actor.ID);
+                            transforms.Add(FlaxSerializationBridge.ToNet(actor.LocalTransform));
+                        }
+                    }
+                    else if (seenChildEditActors.Add(actor.ID))
+                    {
+                        BroadcastActorProperties(actor);
+                    }
                 }
 
                 if (ids.Count > 0)
@@ -630,101 +1075,410 @@ namespace FlaxCollaborate.Sync
 
             if (action is UndoActionObject objAction)
             {
-                object target = objAction.Target;
-                Actor actor = target as Actor ?? (target as ActorNode)?.Actor;
-                if (actor != null && actor)
+                var prepared = objAction.PrepareData();
+                object target = prepared.TargetInstance ?? objAction.Data.Instance.Value ?? objAction.Target;
+                if (TryResolveSceneObject(target, out Actor actor, out Script script))
                 {
-                    string fullJson = actor.ToJson();
-                    string patchJson = BuildPartialJsonPatch(objAction, fullJson, out bool isPartial);
-                    _session.SendPacket(new ActorPropertiesPacket
+                    if (actor != null && actor && !IsPendingCreatedOrDescendant(actor))
                     {
-                        ActorId = actor.ID,
-                        ActorJson = patchJson,
-                        Name = actor.Name ?? string.Empty,
-                        IsActive = actor.IsActive,
-                        LocalTransform = FlaxSerializationBridge.ToNet(actor.LocalTransform),
-                        IsPartialPatch = isPartial
-                    });
-                }
-                else if (target is Script script && script && script.Actor != null)
-                {
-                    string fullJson = JsonSerializer.Serialize(script);
-                    string patchJson = BuildPartialJsonPatch(objAction, fullJson, out bool isPartial);
-                    _session.SendPacket(new ScriptPropertiesPacket
+                        BroadcastActorProperties(actor, prepared.Diff);
+                    }
+                    else if (script != null && script && script.Actor != null && !IsPendingCreatedOrDescendant(script.Actor))
                     {
-                        ActorId = script.Actor.ID,
-                        ScriptId = script.ID,
-                        Enabled = script.Enabled,
-                        OrderInParent = script.OrderInParent,
-                        ScriptJson = patchJson,
-                        IsPartialPatch = isPartial
-                    });
+                        BroadcastScriptProperties(script, prepared.Diff);
+                    }
                 }
                 return;
             }
 
             string fullName = action.GetType().FullName;
-            if (fullName == "FlaxEditor.Actions.AddRemoveScript")
+            switch (fullName)
             {
-                HandleAddRemoveScriptUndo(action);
-            }
-            else if (fullName == "FlaxEditor.Actions.ChangeScriptAction")
-            {
-                HandleChangeScriptUndo(action);
-            }
-            else if (fullName == "FlaxEditor.Actions.BreakPrefabLinkAction")
-            {
-                HandleBreakPrefabLinkUndo(action);
-            }
-            else if (fullName == "FlaxEditor.Actions.EditSplineAction")
-            {
-                HandleActorIdFieldUndo(action, "_splineId");
-            }
-            else if (fullName == "FlaxEditor.Tools.Foliage.Undo.EditFoliageAction")
-            {
-                HandleActorIdFieldUndo(action, "_foliageId");
+                case "FlaxEditor.Actions.AddRemoveScript":
+                    HandleAddRemoveScriptUndo(action);
+                    break;
+                case "FlaxEditor.Actions.ChangeScriptAction":
+                    HandleChangeScriptUndo(action);
+                    break;
+                case "FlaxEditor.Actions.BreakPrefabLinkAction":
+                    HandleBreakPrefabLinkUndo(action);
+                    break;
+                case "FlaxEditor.Actions.ParentActorsAction":
+                    HandleParentActorsPrefabUndo(action);
+                    break;
+                case "FlaxEditor.Actions.EditSplineAction":
+                    HandleActorIdFieldUndo(action, "_splineId");
+                    break;
+                case "FlaxEditor.SceneGraph.Actors.SplineNode+SplinePointNode+DuplicateUndoAction":
+                    HandleActorIdFieldUndo(action, "SplineId");
+                    break;
+                case "FlaxEditor.Tools.Foliage.Undo.EditFoliageAction":
+                case "FlaxEditor.Tools.Foliage.Undo.EditInstanceAction":
+                case "FlaxEditor.Tools.Foliage.Undo.DeleteInstanceAction":
+                    HandleActorIdFieldUndo(action, "_foliageId");
+                    break;
+                case "FlaxEditor.Tools.Terrain.EditTerrainGizmo+AddPatchAction":
+                case "FlaxEditor.Tools.Terrain.EditTab+DeletePatchAction":
+                    HandleTerrainPatchActionUndo(action);
+                    break;
+                case "FlaxEditor.Tools.Terrain.EditTab+EditChunkMaterialAction":
+                    HandleEditChunkMaterialUndo(action);
+                    break;
+                case "FlaxEditor.Tools.EditModelVertexColorsAction":
+                case "FlaxEngine.Tools.EditClothPaintAction":
+                    HandleActorIdFieldUndo(action, "_actorId");
+                    break;
+                case "FlaxEditor.Windows.RenameWindow+RenameUndoAction":
+                    HandleRenameUndo(action);
+                    break;
+                default:
+                    if (HasBaseTypeNamed(action.GetType(), "FlaxEditor.Tools.Terrain.Undo.EditTerrainMapAction"))
+                        HandleEditTerrainMapUndo(action);
+                    break;
             }
         }
 
-        private void HandleActorIdFieldUndo(IUndoAction action, string fieldName)
+        private static bool HasBaseTypeNamed(Type type, string baseFullName)
         {
-            if (!TryGetPrivateField(action, fieldName, out Guid actorId) || actorId == Guid.Empty)
-                return;
+            while (type != null)
+            {
+                if (type.FullName == baseFullName)
+                    return true;
+                type = type.BaseType;
+            }
+            return false;
+        }
 
-            Actor actor = Level.FindActor(actorId);
+        private void BroadcastActorProperties(Actor actor, FlaxEditor.Utilities.MemberComparison[] diff = null, string fullJson = null)
+        {
             if (actor == null || !actor)
                 return;
+
+            string json = fullJson ?? actor.ToJson();
+            if (!(actor is Terrain) && !(actor is Foliage))
+            {
+                _lastSyncedActorJson[actor.ID] = json;
+                TrimJsonCachesIfNeeded();
+            }
+
+            bool isPartial = false;
+            string patchJson = diff != null
+                ? BuildPartialJsonPatch(diff, json, out isPartial)
+                : json;
 
             _session.SendPacket(new ActorPropertiesPacket
             {
                 ActorId = actor.ID,
-                ActorJson = actor.ToJson(),
+                ActorJson = patchJson,
                 Name = actor.Name ?? string.Empty,
                 IsActive = actor.IsActive,
                 LocalTransform = FlaxSerializationBridge.ToNet(actor.LocalTransform),
-                IsPartialPatch = false
+                IsPartialPatch = isPartial
             });
         }
 
-        private static string BuildPartialJsonPatch(UndoActionObject objAction, string fullJson, out bool isPartial)
+        private void BroadcastScriptProperties(Script script, FlaxEditor.Utilities.MemberComparison[] diff = null, string fullJson = null)
+        {
+            if (script == null || !script || script.Actor == null)
+                return;
+
+            string json = fullJson ?? JsonSerializer.Serialize(script);
+            _lastSyncedScriptJson[script.ID] = json;
+            TrimJsonCachesIfNeeded();
+
+            bool isPartial = false;
+            string patchJson = diff != null
+                ? BuildPartialJsonPatch(diff, json, out isPartial)
+                : json;
+
+            _session.SendPacket(new ScriptPropertiesPacket
+            {
+                ActorId = script.Actor.ID,
+                ScriptId = script.ID,
+                Enabled = script.Enabled,
+                OrderInParent = script.OrderInParent,
+                ScriptJson = patchJson,
+                IsPartialPatch = isPartial
+            });
+        }
+
+        private static bool TryResolveSceneObject(object obj, out Actor actor, out Script script)
+        {
+            actor = null;
+            script = null;
+            if (obj == null)
+                return false;
+
+            if (obj is Actor a)
+            {
+                if (a != null && a)
+                {
+                    actor = a;
+                    return true;
+                }
+                return false;
+            }
+
+            if (obj is Script s)
+            {
+                if (s != null && s && s.Actor != null)
+                {
+                    script = s;
+                    return true;
+                }
+                return false;
+            }
+
+            if (obj is ActorNode actorNode)
+            {
+                if (actorNode.Actor != null && actorNode.Actor)
+                {
+                    actor = actorNode.Actor;
+                    return true;
+                }
+                return false;
+            }
+
+            if (obj is FoliageInstanceNode foliageNode)
+            {
+                if (foliageNode.Actor != null && foliageNode.Actor)
+                {
+                    actor = foliageNode.Actor;
+                    return true;
+                }
+                return false;
+            }
+
+            if (obj is SceneGraphNode sgNode)
+            {
+                object editable = sgNode.EditableObject;
+                if (editable != null && !ReferenceEquals(editable, sgNode) && TryResolveSceneObject(editable, out actor, out script))
+                    return true;
+
+                object undoObj = sgNode.UndoRecordObject;
+                if (undoObj != null && !ReferenceEquals(undoObj, sgNode) && TryResolveSceneObject(undoObj, out actor, out script))
+                    return true;
+
+                Actor found = Level.FindActor(sgNode.ID) ?? (Actor)Level.FindScene(sgNode.ID);
+                if (found != null && found)
+                {
+                    actor = found;
+                    return true;
+                }
+
+                SceneGraphNode cur = sgNode.ParentNode;
+                while (cur != null)
+                {
+                    if (cur is ActorNode parentActorNode && parentActorNode.Actor != null && parentActorNode.Actor)
+                    {
+                        actor = parentActorNode.Actor;
+                        return true;
+                    }
+                    cur = cur.ParentNode;
+                }
+                return false;
+            }
+
+            if (obj is Guid id && id != Guid.Empty)
+            {
+                Actor foundActor = Level.FindActor(id) ?? (Actor)Level.FindScene(id);
+                if (foundActor != null && foundActor)
+                {
+                    actor = foundActor;
+                    return true;
+                }
+
+                Script foundScript = FlaxEngine.Object.TryFind<Script>(ref id);
+                if (foundScript != null && foundScript && foundScript.Actor != null)
+                {
+                    script = foundScript;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void HandleActorIdFieldUndo(IUndoAction action, params string[] fieldNames)
+        {
+            Guid actorId = Guid.Empty;
+            for (int i = 0; i < fieldNames.Length; i++)
+            {
+                if (TryGetPrivateField(action, fieldNames[i], out actorId) && actorId != Guid.Empty)
+                    break;
+            }
+
+            if (actorId == Guid.Empty)
+                return;
+
+            Actor actor = Level.FindActor(actorId);
+            if (actor == null || !actor || IsPendingCreatedOrDescendant(actor))
+                return;
+
+            BroadcastActorProperties(actor);
+        }
+
+        private void HandleEditTerrainMapUndo(IUndoAction action)
+        {
+            if (!TryGetPrivateField(action, "_terrain", out Guid terrainId) || terrainId == Guid.Empty)
+                return;
+
+            Terrain terrain = Level.FindActor(terrainId) as Terrain;
+            if (terrain == null || !terrain)
+                return;
+
+            if (!TryGetPrivateField(action, "_patches", out IEnumerable patches) || patches == null)
+                return;
+
+            var seen = new HashSet<(int, int)>();
+            foreach (object patchObj in patches)
+            {
+                if (!TryGetPrivateField(patchObj, "PatchCoord", out Int2 coord))
+                    continue;
+                if (!seen.Add((coord.X, coord.Y)))
+                    continue;
+
+                if (terrain.HasPatch(ref coord))
+                {
+                    string data = TerrainTools.SerializePatch(terrain, ref coord);
+                    _session.SendPacket(new TerrainPatchPacket
+                    {
+                        TerrainId = terrainId,
+                        Action = TerrainPatchAction.AddOrUpdatePatch,
+                        PatchX = coord.X,
+                        PatchZ = coord.Y,
+                        PatchData = data
+                    });
+                }
+                else
+                {
+                    _session.SendPacket(new TerrainPatchPacket
+                    {
+                        TerrainId = terrainId,
+                        Action = TerrainPatchAction.DeletePatch,
+                        PatchX = coord.X,
+                        PatchZ = coord.Y
+                    });
+                }
+            }
+        }
+
+        private void HandleTerrainPatchActionUndo(IUndoAction action)
+        {
+            if (!TryGetPrivateField(action, "_terrainId", out Guid terrainId) || terrainId == Guid.Empty)
+                return;
+            if (!TryGetPrivateField(action, "_patchCoord", out Int2 coord))
+                return;
+
+            Terrain terrain = Level.FindActor(terrainId) as Terrain;
+            if (terrain == null || !terrain)
+                return;
+
+            if (terrain.HasPatch(ref coord))
+            {
+                string data = TerrainTools.SerializePatch(terrain, ref coord);
+                _session.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.AddOrUpdatePatch,
+                    PatchX = coord.X,
+                    PatchZ = coord.Y,
+                    PatchData = data
+                });
+            }
+            else
+            {
+                _session.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.DeletePatch,
+                    PatchX = coord.X,
+                    PatchZ = coord.Y
+                });
+            }
+        }
+
+        private void HandleEditChunkMaterialUndo(IUndoAction action)
+        {
+            if (!TryGetPrivateField(action, "_terrainId", out Guid terrainId) || terrainId == Guid.Empty)
+                return;
+            if (!TryGetPrivateField(action, "_patchCoord", out Int2 patchCoord))
+                return;
+            if (!TryGetPrivateField(action, "_chunkCoord", out Int2 chunkCoord))
+                return;
+
+            Terrain terrain = Level.FindActor(terrainId) as Terrain;
+            if (terrain == null || !terrain)
+                return;
+
+            MaterialBase mat = terrain.GetChunkOverrideMaterial(ref patchCoord, ref chunkCoord);
+            _session.SendPacket(new TerrainPatchPacket
+            {
+                TerrainId = terrainId,
+                Action = TerrainPatchAction.SetChunkMaterial,
+                PatchX = patchCoord.X,
+                PatchZ = patchCoord.Y,
+                ChunkX = chunkCoord.X,
+                ChunkZ = chunkCoord.Y,
+                MaterialId = mat != null ? mat.ID : Guid.Empty
+            });
+        }
+
+        private void HandleRenameUndo(IUndoAction action)
+        {
+            if (!TryGetPrivateField(action, "ActorsToRename", out Actor[] actors) || actors == null)
+                return;
+
+            for (int i = 0; i < actors.Length; i++)
+            {
+                Actor actor = actors[i];
+                if (actor == null || !actor || actor is Scene || IsPendingCreatedOrDescendant(actor))
+                    continue;
+
+                _session.SendPacket(new ActorNameChangedPacket
+                {
+                    ActorId = actor.ID,
+                    Name = actor.Name ?? string.Empty
+                });
+            }
+        }
+
+        private static string MapMemberToJsonKey(string memberName)
+        {
+            switch (memberName)
+            {
+                case "Entries":
+                    return "Buffer";
+                case "LocalPosition":
+                case "Position":
+                case "LocalOrientation":
+                case "Orientation":
+                case "LocalScale":
+                case "Scale":
+                case "LocalTransform":
+                case "EulerAngles":
+                case "LocalEulerAngles":
+                case "Direction":
+                    return "Transform";
+                default:
+                    return memberName;
+            }
+        }
+
+        private static string BuildPartialJsonPatch(FlaxEditor.Utilities.MemberComparison[] diff, string fullJson, out bool isPartial)
         {
             isPartial = false;
-            if (string.IsNullOrEmpty(fullJson))
+            if (string.IsNullOrEmpty(fullJson) || diff == null)
                 return fullJson;
 
             try
             {
-                var prepared = objAction.PrepareData();
-                var diff = prepared.Diff;
-                if (diff == null)
-                    return fullJson;
-
                 var modifiedTopLevel = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var item in diff)
                 {
                     string path = item.MemberPath.Path;
                     if (string.IsNullOrEmpty(path))
-                        continue;
+                        return fullJson;
 
                     int dotIdx = path.IndexOf('.');
                     int bracketIdx = path.IndexOf('[');
@@ -732,8 +1486,9 @@ namespace FlaxCollaborate.Sync
                         ? Math.Min(dotIdx, bracketIdx)
                         : Math.Max(dotIdx, bracketIdx);
                     string topLevel = splitIdx >= 0 ? path.Substring(0, splitIdx) : path;
-                    if (!string.IsNullOrEmpty(topLevel))
-                        modifiedTopLevel.Add(topLevel);
+                    if (string.IsNullOrEmpty(topLevel))
+                        return fullJson;
+                    modifiedTopLevel.Add(MapMemberToJsonKey(topLevel));
                 }
 
                 if (modifiedTopLevel.Count == 0)
@@ -743,8 +1498,9 @@ namespace FlaxCollaborate.Sync
                 var patch = new JObject();
                 foreach (string key in modifiedTopLevel)
                 {
-                    if (source.TryGetValue(key, StringComparison.Ordinal, out JToken value))
-                        patch[key] = value;
+                    if (!source.TryGetValue(key, StringComparison.Ordinal, out JToken value))
+                        return fullJson;
+                    patch[key] = value;
                 }
 
                 if (patch.Count == 0)
@@ -769,6 +1525,13 @@ namespace FlaxCollaborate.Sync
             Script liveScript = FlaxEngine.Object.TryFind<Script>(ref scriptId);
             if (liveScript != null && liveScript && liveScript.Actor != null)
             {
+                if (IsPendingCreatedOrDescendant(liveScript.Actor))
+                    return;
+
+                string scriptJson = JsonSerializer.Serialize(liveScript);
+                _lastSyncedScriptJson[liveScript.ID] = scriptJson;
+                TrimJsonCachesIfNeeded();
+
                 _session.SendPacket(new ScriptAddedPacket
                 {
                     ActorId = liveScript.Actor.ID,
@@ -778,11 +1541,12 @@ namespace FlaxCollaborate.Sync
                     OrderInParent = liveScript.OrderInParent,
                     PrefabId = liveScript.PrefabID,
                     PrefabObjectId = liveScript.PrefabObjectID,
-                    ScriptJson = JsonSerializer.Serialize(liveScript)
+                    ScriptJson = scriptJson
                 });
             }
             else
             {
+                _lastSyncedScriptJson.Remove(scriptId);
                 _session.SendPacket(new ScriptRemovedPacket
                 {
                     ActorId = parentId,
@@ -799,49 +1563,117 @@ namespace FlaxCollaborate.Sync
             Script liveScript = FlaxEngine.Object.TryFind<Script>(ref scriptId);
             if (liveScript != null && liveScript && liveScript.Actor != null)
             {
+                string scriptJson = JsonSerializer.Serialize(liveScript);
+                _lastSyncedScriptJson[liveScript.ID] = scriptJson;
+                TrimJsonCachesIfNeeded();
+
                 _session.SendPacket(new ScriptPropertiesPacket
                 {
                     ActorId = liveScript.Actor.ID,
                     ScriptId = liveScript.ID,
                     Enabled = liveScript.Enabled,
                     OrderInParent = liveScript.OrderInParent,
-                    ScriptJson = JsonSerializer.Serialize(liveScript)
+                    ScriptJson = scriptJson
                 });
             }
         }
 
         private void HandleBreakPrefabLinkUndo(IUndoAction action)
         {
-            if (!TryGetPrivateField(action, "_actorId", out Guid actorId))
+            var uniqueIds = new HashSet<Guid>();
+            if (TryGetPrivateField(action, "_actorId", out Guid actorId) && actorId != Guid.Empty)
+            {
+                Actor root = Level.FindActor(actorId);
+                if (root != null && root)
+                    CollectPrefabLinkIds(root, uniqueIds);
+                else
+                    uniqueIds.Add(actorId);
+            }
+
+            if (TryGetPrivateField(action, "_items", out IEnumerable items) && items != null)
+            {
+                foreach (object item in items)
+                {
+                    if (TryGetPrivateField(item, "ID", out Guid itemId) && itemId != Guid.Empty)
+                        uniqueIds.Add(itemId);
+                }
+            }
+
+            if (uniqueIds.Count == 0)
                 return;
 
-            Actor root = Level.FindActor(actorId);
-            if (root == null || !root)
-                return;
+            var actorIds = new List<Guid>(uniqueIds.Count);
+            var prefabIds = new List<Guid>(uniqueIds.Count);
+            var prefabObjIds = new List<Guid>(uniqueIds.Count);
+            foreach (Guid rawId in uniqueIds)
+            {
+                Guid id = rawId;
+                SceneObject obj = Level.FindActor(id) ?? (SceneObject)FlaxEngine.Object.TryFind<Script>(ref id);
+                if (obj != null && obj)
+                {
+                    actorIds.Add(obj.ID);
+                    prefabIds.Add(obj.PrefabID);
+                    prefabObjIds.Add(obj.PrefabObjectID);
+                }
+            }
 
-            var actorIds = new List<Guid>();
-            var prefabIds = new List<Guid>();
-            var prefabObjIds = new List<Guid>();
-            CollectPrefabLinkHierarchy(root, actorIds, prefabIds, prefabObjIds);
+            if (actorIds.Count == 0)
+                return;
 
             _session.SendPacket(new ActorPrefabLinkPacket
             {
                 ActorIds = actorIds.ToArray(),
                 PrefabIds = prefabIds.ToArray(),
                 PrefabObjectIds = prefabObjIds.ToArray(),
-                IsLinked = root.HasPrefabLink
+                IsLinked = prefabIds.Any(p => p != Guid.Empty)
             });
         }
 
-        private static void CollectPrefabLinkHierarchy(
-            Actor actor,
-            List<Guid> actorIds,
-            List<Guid> prefabIds,
-            List<Guid> prefabObjIds)
+        private void HandleParentActorsPrefabUndo(IUndoAction action)
         {
-            actorIds.Add(actor.ID);
-            prefabIds.Add(actor.PrefabID);
-            prefabObjIds.Add(actor.PrefabObjectID);
+            if (!TryGetPrivateField(action, "_idsForPrefab", out Guid[] ids) || ids == null || ids.Length == 0)
+                return;
+
+            var actorIds = new List<Guid>(ids.Length);
+            var prefabIds = new List<Guid>(ids.Length);
+            var prefabObjIds = new List<Guid>(ids.Length);
+            for (int i = 0; i < ids.Length; i++)
+            {
+                Guid id = ids[i];
+                SceneObject obj = Level.FindActor(id) ?? (SceneObject)FlaxEngine.Object.TryFind<Script>(ref id);
+                if (obj != null && obj)
+                {
+                    actorIds.Add(obj.ID);
+                    prefabIds.Add(obj.PrefabID);
+                    prefabObjIds.Add(obj.PrefabObjectID);
+                }
+            }
+
+            if (actorIds.Count == 0)
+                return;
+
+            _session.SendPacket(new ActorPrefabLinkPacket
+            {
+                ActorIds = actorIds.ToArray(),
+                PrefabIds = prefabIds.ToArray(),
+                PrefabObjectIds = prefabObjIds.ToArray(),
+                IsLinked = prefabIds.Any(p => p != Guid.Empty)
+            });
+        }
+
+        private static void CollectPrefabLinkIds(Actor actor, HashSet<Guid> uniqueIds)
+        {
+            uniqueIds.Add(actor.ID);
+
+            Script[] scripts = actor.Scripts;
+            if (scripts != null)
+            {
+                for (int i = 0; i < scripts.Length; i++)
+                {
+                    if (scripts[i] != null && scripts[i])
+                        uniqueIds.Add(scripts[i].ID);
+                }
+            }
 
             Actor[] children = actor.Children;
             if (children == null)
@@ -850,7 +1682,7 @@ namespace FlaxCollaborate.Sync
             for (int i = 0; i < children.Length; i++)
             {
                 if (children[i] != null)
-                    CollectPrefabLinkHierarchy(children[i], actorIds, prefabIds, prefabObjIds);
+                    CollectPrefabLinkIds(children[i], uniqueIds);
             }
         }
 
@@ -860,17 +1692,23 @@ namespace FlaxCollaborate.Sync
             if (instance == null)
                 return false;
 
-            FieldInfo field = instance.GetType().GetField(
-                fieldName,
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (field == null)
-                return false;
-
-            object raw = field.GetValue(instance);
-            if (raw is T typed)
+            Type type = instance.GetType();
+            while (type != null)
             {
-                value = typed;
-                return true;
+                FieldInfo field = type.GetField(
+                    fieldName,
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                if (field != null)
+                {
+                    object raw = field.GetValue(instance);
+                    if (raw is T typed)
+                    {
+                        value = typed;
+                        return true;
+                    }
+                    return false;
+                }
+                type = type.BaseType;
             }
             return false;
         }
@@ -901,6 +1739,10 @@ namespace FlaxCollaborate.Sync
                     setApplyingRemote: applying => _isApplyingRemote = applying);
                 if (applied)
                 {
+                    _lastSyncedActorJson.Clear();
+                    _lastSyncedScriptJson.Clear();
+                    _pendingDeferredParentChanges.Clear();
+                    _pendingInspectorSync = false;
                     MissingAssetScanner.RecordFromRemotePacket(snapshot, _trackedMissingAssets);
                     SceneMutatedRemotely?.Invoke();
                 }
@@ -965,6 +1807,10 @@ namespace FlaxCollaborate.Sync
                         ApplySceneLifecycle(lifecycle);
                         mutated = true;
                         break;
+                    case TerrainPatchPacket terrainPatch:
+                        ApplyTerrainPatch(terrainPatch);
+                        mutated = true;
+                        break;
                 }
             }
             finally
@@ -982,7 +1828,8 @@ namespace FlaxCollaborate.Sync
         private static bool IsScenePacket(Packet packet)
         {
             return (packet.Id >= PacketId.SceneSnapshot && packet.Id <= PacketId.ActorPrefabLink) ||
-                   packet.Id == PacketId.SceneLifecycle;
+                   packet.Id == PacketId.SceneLifecycle ||
+                   packet.Id == PacketId.TerrainPatch;
         }
 
         private static Actor ResolveParentActor(Guid parentId)
@@ -992,7 +1839,26 @@ namespace FlaxCollaborate.Sync
                    (Level.ScenesCount > 0 ? (Actor)Level.GetScene(0) : null);
         }
 
-        private static void ApplyActorSpawned(ActorSpawnedPacket pkt)
+        private static bool ContainsBoxBrush(Actor actor)
+        {
+            if (actor == null || !actor)
+                return false;
+            if (actor is BoxBrush)
+                return true;
+
+            Actor[] children = actor.Children;
+            if (children == null)
+                return false;
+
+            for (int i = 0; i < children.Length; i++)
+            {
+                if (ContainsBoxBrush(children[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private void ApplyActorSpawned(ActorSpawnedPacket pkt)
         {
             if (pkt.ActorBytes == null || pkt.ActorBytes.Length == 0)
                 return;
@@ -1017,10 +1883,13 @@ namespace FlaxCollaborate.Sync
             if (pkt.PrefabId != Guid.Empty)
                 root.LinkPrefab(pkt.PrefabId, pkt.PrefabObjectId);
 
-            MarkSceneAndInspector(root.Scene);
+            if (ContainsBoxBrush(root))
+                root.Scene?.BuildCSG();
+
+            MarkSceneAndInspector(root.Scene, root);
         }
 
-        private static void ApplyActorDeleted(ActorDeletedPacket pkt)
+        private void ApplyActorDeleted(ActorDeletedPacket pkt)
         {
             if (pkt.ActorIds == null)
                 return;
@@ -1031,19 +1900,35 @@ namespace FlaxCollaborate.Sync
                 if (actor == null || actor is Scene)
                     continue;
 
+                bool rebuildCsg = ContainsBoxBrush(actor);
                 Scene scene = actor.Scene;
+                _lastSyncedActorJson.Remove(actor.ID);
+                Script[] scripts = actor.Scripts;
+                if (scripts != null)
+                {
+                    for (int j = 0; j < scripts.Length; j++)
+                    {
+                        if (scripts[j] != null)
+                            _lastSyncedScriptJson.Remove(scripts[j].ID);
+                    }
+                }
+
                 FlaxEngine.Object.Destroy(ref actor);
-                MarkSceneAndInspector(scene);
+                if (rebuildCsg)
+                    scene?.BuildCSG();
+                MarkSceneAndInspector(scene, actor);
             }
 
             Scripting.FlushRemovedObjects();
         }
 
-        private static void ApplyActorTransform(ActorTransformPacket pkt)
+        private void ApplyActorTransform(ActorTransformPacket pkt)
         {
             if (pkt.ActorIds == null || pkt.LocalTransforms == null)
                 return;
 
+            bool anySelected = false;
+            HashSet<Scene> csgScenes = null;
             int count = Math.Min(pkt.ActorIds.Length, pkt.LocalTransforms.Length);
             for (int i = 0; i < count; i++)
             {
@@ -1052,15 +1937,37 @@ namespace FlaxCollaborate.Sync
                     continue;
 
                 actor.LocalTransform = FlaxSerializationBridge.ToFlaxTransform(pkt.LocalTransforms[i]);
-                if (pkt.IsFinal && actor.Scene != null)
-                    Editor.Instance.Scene.MarkSceneEdited(actor.Scene);
+                if (pkt.IsFinal)
+                {
+                    if (actor.Scene != null)
+                    {
+                        Editor.Instance.Scene.MarkSceneEdited(actor.Scene);
+                        if (ContainsBoxBrush(actor))
+                        {
+                            csgScenes ??= new HashSet<Scene>();
+                            csgScenes.Add(actor.Scene);
+                        }
+                    }
+
+                    if (!(actor is Terrain) && !(actor is Foliage) && _lastSyncedActorJson.ContainsKey(actor.ID))
+                        _lastSyncedActorJson[actor.ID] = actor.ToJson();
+
+                    if (IsActorSelectedInInspector(actor))
+                        anySelected = true;
+                }
             }
 
-            if (pkt.IsFinal)
-                Editor.Instance.Windows.PropertiesWin?.Presenter?.BuildLayoutOnUpdate();
+            if (csgScenes != null)
+            {
+                foreach (Scene s in csgScenes)
+                    s?.BuildCSG();
+            }
+
+            if (pkt.IsFinal && anySelected)
+                (_hookedPresenter ?? Editor.Instance.Windows?.PropertiesWin?.Presenter)?.BuildLayoutOnUpdate();
         }
 
-        private static void ApplyActorParentChanged(ActorParentChangedPacket pkt)
+        private void ApplyActorParentChanged(ActorParentChangedPacket pkt)
         {
             Actor actor = Level.FindActor(pkt.ActorId);
             if (actor == null || actor is Scene)
@@ -1071,40 +1978,52 @@ namespace FlaxCollaborate.Sync
                 actor.SetParent(newParent, false, false);
             actor.OrderInParent = pkt.NewOrderInParent;
             actor.LocalTransform = FlaxSerializationBridge.ToFlaxTransform(pkt.LocalTransform);
-            MarkSceneAndInspector(actor.Scene);
+            if (ContainsBoxBrush(actor))
+                actor.Scene?.BuildCSG();
+            MarkSceneAndInspector(actor.Scene, actor);
         }
 
-        private static void ApplyActorOrderChanged(ActorOrderChangedPacket pkt)
+        private void ApplyActorOrderChanged(ActorOrderChangedPacket pkt)
         {
             Actor actor = Level.FindActor(pkt.ActorId);
             if (actor == null || actor is Scene)
                 return;
 
             actor.OrderInParent = pkt.OrderInParent;
-            MarkSceneAndInspector(actor.Scene);
+            if (ContainsBoxBrush(actor))
+                actor.Scene?.BuildCSG();
+            MarkSceneAndInspector(actor.Scene, actor);
         }
 
-        private static void ApplyActorNameChanged(ActorNameChangedPacket pkt)
+        private void ApplyActorNameChanged(ActorNameChangedPacket pkt)
         {
-            Actor actor = Level.FindActor(pkt.ActorId);
-            if (actor == null || actor is Scene)
+            Actor actor = Level.FindActor(pkt.ActorId) ?? (Actor)Level.FindScene(pkt.ActorId);
+            if (actor == null)
                 return;
 
             actor.Name = pkt.Name ?? string.Empty;
-            MarkSceneAndInspector(actor.Scene);
+            if (!(actor is Terrain) && !(actor is Foliage) && _lastSyncedActorJson.ContainsKey(actor.ID))
+                _lastSyncedActorJson[actor.ID] = actor.ToJson();
+            UpdateActorTreeNodeVisuals(actor);
+            MarkSceneAndInspector(actor is Scene s ? s : actor.Scene, actor);
         }
 
-        private static void ApplyActorActiveChanged(ActorActiveChangedPacket pkt)
+        private void ApplyActorActiveChanged(ActorActiveChangedPacket pkt)
         {
             Actor actor = Level.FindActor(pkt.ActorId);
             if (actor == null || actor is Scene)
                 return;
 
             actor.IsActive = pkt.IsActive;
-            MarkSceneAndInspector(actor.Scene);
+            if (ContainsBoxBrush(actor))
+                actor.Scene?.BuildCSG();
+            if (!(actor is Terrain) && !(actor is Foliage) && _lastSyncedActorJson.ContainsKey(actor.ID))
+                _lastSyncedActorJson[actor.ID] = actor.ToJson();
+            UpdateActorTreeNodeVisuals(actor);
+            MarkSceneAndInspector(actor.Scene, actor);
         }
 
-        private static void ApplyActorProperties(ActorPropertiesPacket pkt)
+        private void ApplyActorProperties(ActorPropertiesPacket pkt)
         {
             Actor actor = Level.FindActor(pkt.ActorId) ?? (Actor)Level.FindScene(pkt.ActorId);
             if (actor == null)
@@ -1113,28 +2032,19 @@ namespace FlaxCollaborate.Sync
             if (pkt.IsPartialPatch)
             {
                 if (!string.IsNullOrEmpty(pkt.ActorJson))
-                {
                     actor.FromJson(pkt.ActorJson);
-                    try
-                    {
-                        if (JObject.Parse(pkt.ActorJson).ContainsKey("Name"))
-                        {
-                            ActorNode node = Editor.Instance.Scene.GetActorNode(actor);
-                            node?.TreeNode?.UpdateText();
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore malformed partial JSON check; FromJson already ran.
-                    }
-                }
             }
             else
             {
                 if (!string.IsNullOrEmpty(pkt.ActorJson))
                     actor.FromJson(pkt.ActorJson);
 
-                if (!(actor is Scene))
+                if (actor is Scene)
+                {
+                    if (!string.IsNullOrEmpty(pkt.Name))
+                        actor.Name = pkt.Name;
+                }
+                else
                 {
                     actor.Name = pkt.Name ?? actor.Name;
                     actor.IsActive = pkt.IsActive;
@@ -1142,10 +2052,66 @@ namespace FlaxCollaborate.Sync
                 }
             }
 
-            MarkSceneAndInspector(actor is Scene sceneActor ? sceneActor : actor.Scene);
+            PostApplyActorProperties(actor, pkt.ActorJson, pkt.IsPartialPatch);
+            MarkSceneAndInspector(actor is Scene sceneActor ? sceneActor : actor.Scene, actor);
         }
 
-        private static void ApplyScriptAdded(ScriptAddedPacket pkt)
+        private void PostApplyActorProperties(Actor actor, string json, bool isPartialPatch)
+        {
+            if (actor == null || !actor)
+                return;
+
+            if (!isPartialPatch || (json != null && (json.Contains("\"Name\"") || json.Contains("\"IsActive\""))))
+                UpdateActorTreeNodeVisuals(actor);
+
+            if (actor is BoxBrush)
+                actor.Scene?.BuildCSG();
+            else if (actor is Foliage foliage)
+                foliage.RebuildClusters();
+            else if (actor is Spline spline)
+                _onSplineEditedMethod?.Invoke(null, new object[] { spline });
+            else if (actor is StaticModel staticModel && !isPartialPatch && !HasJsonKey(json, "VertexColors"))
+                staticModel.RemoveVertexColors();
+            else if (actor is Cloth cloth && !isPartialPatch && !HasJsonKey(json, "Paint"))
+                cloth.SetPaint(null);
+
+            if (!(actor is Terrain) && !(actor is Foliage))
+            {
+                _lastSyncedActorJson[actor.ID] = actor.ToJson();
+                TrimJsonCachesIfNeeded();
+            }
+        }
+
+        private static bool HasJsonKey(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key))
+                return false;
+
+            try
+            {
+                return JObject.Parse(json).ContainsKey(key);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void UpdateActorTreeNodeVisuals(Actor actor)
+        {
+            if (actor == null || !actor)
+                return;
+
+            ActorNode node = Editor.Instance?.Scene?.GetActorNode(actor);
+            var treeNode = node?.TreeNode;
+            if (treeNode == null)
+                return;
+
+            treeNode.UpdateText();
+            _cacheTextColorMethod?.Invoke(treeNode, null);
+        }
+
+        private void ApplyScriptAdded(ScriptAddedPacket pkt)
         {
             Actor actor = Level.FindActor(pkt.ActorId);
             if (actor == null)
@@ -1186,23 +2152,27 @@ namespace FlaxCollaborate.Sync
             if (pkt.PrefabId != Guid.Empty)
                 script.LinkPrefab(pkt.PrefabId, pkt.PrefabObjectId);
 
-            MarkSceneAndInspector(actor.Scene);
+            _lastSyncedScriptJson[script.ID] = JsonSerializer.Serialize(script);
+            TrimJsonCachesIfNeeded();
+            MarkSceneAndInspector(actor.Scene, actor);
         }
 
-        private static void ApplyScriptRemoved(ScriptRemovedPacket pkt)
+        private void ApplyScriptRemoved(ScriptRemovedPacket pkt)
         {
             Guid scriptId = pkt.ScriptId;
+            _lastSyncedScriptJson.Remove(scriptId);
             Script script = FlaxEngine.Object.TryFind<Script>(ref scriptId);
             if (script == null)
                 return;
 
-            Scene scene = script.Actor?.Scene;
+            Actor owner = script.Actor;
+            Scene scene = owner?.Scene;
             FlaxEngine.Object.Destroy(ref script);
             Scripting.FlushRemovedObjects();
-            MarkSceneAndInspector(scene);
+            MarkSceneAndInspector(scene, owner);
         }
 
-        private static void ApplyScriptProperties(ScriptPropertiesPacket pkt)
+        private void ApplyScriptProperties(ScriptPropertiesPacket pkt)
         {
             Guid scriptId = pkt.ScriptId;
             Script script = FlaxEngine.Object.TryFind<Script>(ref scriptId);
@@ -1218,7 +2188,9 @@ namespace FlaxCollaborate.Sync
                 script.OrderInParent = pkt.OrderInParent;
             }
 
-            MarkSceneAndInspector(script.Actor?.Scene);
+            _lastSyncedScriptJson[script.ID] = JsonSerializer.Serialize(script);
+            TrimJsonCachesIfNeeded();
+            MarkSceneAndInspector(script.Actor?.Scene, script.Actor);
         }
 
         private static void ApplySceneLifecycle(SceneLifecyclePacket pkt)
@@ -1250,15 +2222,16 @@ namespace FlaxCollaborate.Sync
             }
         }
 
-        private static void ApplyActorPrefabLink(ActorPrefabLinkPacket pkt)
+        private void ApplyActorPrefabLink(ActorPrefabLinkPacket pkt)
         {
             if (pkt.ActorIds == null)
                 return;
 
             for (int i = 0; i < pkt.ActorIds.Length; i++)
             {
-                Actor actor = Level.FindActor(pkt.ActorIds[i]);
-                if (actor == null)
+                Guid id = pkt.ActorIds[i];
+                SceneObject obj = Level.FindActor(id) ?? (SceneObject)FlaxEngine.Object.TryFind<Script>(ref id);
+                if (obj == null)
                     continue;
 
                 if (pkt.IsLinked && pkt.PrefabIds != null && i < pkt.PrefabIds.Length && pkt.PrefabIds[i] != Guid.Empty)
@@ -1266,23 +2239,96 @@ namespace FlaxCollaborate.Sync
                     Guid prefabObjId = pkt.PrefabObjectIds != null && i < pkt.PrefabObjectIds.Length
                         ? pkt.PrefabObjectIds[i]
                         : Guid.Empty;
-                    actor.LinkPrefab(pkt.PrefabIds[i], prefabObjId);
+                    obj.LinkPrefab(pkt.PrefabIds[i], prefabObjId);
                 }
                 else
                 {
-                    actor.BreakPrefabLink();
+                    obj.BreakPrefabLink();
                 }
 
-                MarkSceneAndInspector(actor.Scene);
+                if (obj is Actor actor)
+                {
+                    UpdateActorTreeNodeVisuals(actor);
+                    MarkSceneAndInspector(actor.Scene, actor);
+                }
+                else if (obj is Script script)
+                {
+                    MarkSceneAndInspector(script.Actor?.Scene, script.Actor);
+                }
             }
         }
 
-        private static void MarkSceneAndInspector(Scene scene)
+        private void ApplyTerrainPatch(TerrainPatchPacket pkt)
+        {
+            if (pkt.TerrainId == Guid.Empty)
+                return;
+
+            Terrain terrain = Level.FindActor(pkt.TerrainId) as Terrain;
+            if (terrain == null || !terrain)
+                return;
+
+            var patchCoord = new Int2(pkt.PatchX, pkt.PatchZ);
+            switch (pkt.Action)
+            {
+                case TerrainPatchAction.AddOrUpdatePatch:
+                    if (!terrain.HasPatch(ref patchCoord))
+                        terrain.AddPatch(ref patchCoord);
+                    if (!string.IsNullOrEmpty(pkt.PatchData))
+                        TerrainTools.DeserializePatch(terrain, ref patchCoord, pkt.PatchData);
+                    else
+                        TerrainTools.InitializePatch(terrain, ref patchCoord);
+                    break;
+
+                case TerrainPatchAction.DeletePatch:
+                    if (terrain.HasPatch(ref patchCoord))
+                        terrain.RemovePatch(ref patchCoord);
+                    break;
+
+                case TerrainPatchAction.SetChunkMaterial:
+                    var chunkCoord = new Int2(pkt.ChunkX, pkt.ChunkZ);
+                    MaterialBase mat = pkt.MaterialId != Guid.Empty
+                        ? Content.LoadAsync<MaterialBase>(pkt.MaterialId)
+                        : null;
+                    terrain.SetChunkOverrideMaterial(ref patchCoord, ref chunkCoord, mat);
+                    break;
+            }
+
+            MarkSceneAndInspector(terrain.Scene, terrain);
+        }
+
+        private bool IsActorSelectedInInspector(Actor target)
+        {
+            if (target == null)
+                return false;
+
+            var selection = (_hookedPresenter ?? Editor.Instance.Windows?.PropertiesWin?.Presenter)?.Selection;
+            if (selection == null || selection.Count == 0)
+                return false;
+
+            for (int i = 0; i < selection.Count; i++)
+            {
+                if (TryResolveSceneObject(selection[i], out Actor selectedActor, out Script selectedScript))
+                {
+                    if (selectedActor == target || selectedScript?.Actor == target)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private void MarkSceneAndInspector(Scene scene, Actor editedActor = null)
         {
             if (scene != null)
                 Editor.Instance.Scene.MarkSceneEdited(scene);
 
-            Editor.Instance.Windows.PropertiesWin?.Presenter?.BuildLayoutOnUpdate();
+            var presenter = _hookedPresenter ?? Editor.Instance.Windows?.PropertiesWin?.Presenter;
+            if (presenter == null)
+                return;
+
+            if (editedActor != null && !IsActorSelectedInInspector(editedActor))
+                return;
+
+            presenter.BuildLayoutOnUpdate();
         }
 
         #endregion

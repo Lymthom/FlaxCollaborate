@@ -38,6 +38,7 @@ namespace FlaxCollaborate.Tests
             await RunTestAsync("DedicatedServer_CheckpointCompaction_PreservesInFlightDeltas", DedicatedServer_CheckpointCompaction_PreservesInFlightDeltasAsync);
             await RunTestAsync("DedicatedServer_DriftDetection_DetectsMismatchAndRecovery", DedicatedServer_DriftDetection_DetectsMismatchAndRecoveryAsync);
             await RunTestAsync("DedicatedServer_MultiClientChaosConvergence", DedicatedServer_MultiClientChaosConvergenceAsync, timeoutSeconds: 30);
+            await RunTestAsync("DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplay", DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplayAsync, timeoutSeconds: 20);
 
             Console.WriteLine();
             Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -110,10 +111,10 @@ namespace FlaxCollaborate.Tests
                 new ActorOrderChangedPacket { SenderId = 2, ActorId = guid1, OrderInParent = 5 },
                 new ActorNameChangedPacket { SenderId = 2, ActorId = guid1, Name = "Renamed" },
                 new ActorActiveChangedPacket { SenderId = 2, ActorId = guid1, IsActive = false },
-                new ActorPropertiesPacket { SenderId = 2, ActorId = guid1, ActorJson = "{\"Name\":\"Renamed\"}", Name = "Renamed", IsActive = true, LocalTransform = new NetTransform(new NetVec3(0, 0, 0), new NetQuat(0, 0, 0, 1), new NetFloat3(1, 1, 1)) },
+                new ActorPropertiesPacket { SenderId = 2, ActorId = guid1, ActorJson = "{\"Name\":\"Renamed\"}", Name = "Renamed", IsActive = true, LocalTransform = new NetTransform(new NetVec3(0, 0, 0), new NetQuat(0, 0, 0, 1), new NetFloat3(1, 1, 1)), IsPartialPatch = true },
                 new ScriptAddedPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2, ScriptTypeName = "Game.TestScript", Enabled = true, OrderInParent = 0, PrefabId = Guid.Empty, PrefabObjectId = Guid.Empty, ScriptJson = "{}" },
                 new ScriptRemovedPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2 },
-                new ScriptPropertiesPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2, Enabled = false, OrderInParent = 1, ScriptJson = "{\"Speed\":5}" },
+                new ScriptPropertiesPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2, Enabled = false, OrderInParent = 1, ScriptJson = "{\"Speed\":5}", IsPartialPatch = true },
                 new ActorPrefabLinkPacket { SenderId = 2, ActorIds = new[] { guid1 }, PrefabIds = new[] { guid2 }, PrefabObjectIds = new[] { guid1 }, IsLinked = true },
                 new ServerSeedRequestPacket { SenderId = 1, IsInitialSeed = true, Reason = "Empty room" },
                 new SceneSnapshotUploadPacket { SenderId = 2, ResetRoom = true, Scenes = new List<SceneEntryDto> { new SceneEntryDto { SceneId = guid1, Name = "Scene 0", Path = "Content/Scene 0.scene", SceneBytes = new byte[] { 1, 2, 3, 4 } } } },
@@ -127,7 +128,8 @@ namespace FlaxCollaborate.Tests
                 new ScriptManifestUploadPacket { SenderId = 2, ResetScripts = false, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ContentUtf8 = "class A {}", IsDeleted = false, LastAuthor = "Alice" } } },
                 new SceneChecksumPacket { SenderId = 2, Sequence = 1042L, ChecksumSha256 = "deadbeef", SceneCount = 2, ActorCount = 42 },
                 new SyncHealthPacket { SenderId = 1, InSync = true, Summary = "In Sync", ExpectedSequence = 1042L, ExpectedChecksum = "deadbeef" },
-                new SceneLifecyclePacket { SenderId = 2, IsOpened = true, SceneId = guid1, Scene = new SceneEntryDto { SceneId = guid1, Name = "Sub", Path = "Content/Sub.scene", SceneBytes = new byte[] { 7, 8, 9 } } }
+                new SceneLifecyclePacket { SenderId = 2, IsOpened = true, SceneId = guid1, Scene = new SceneEntryDto { SceneId = guid1, Name = "Sub", Path = "Content/Sub.scene", SceneBytes = new byte[] { 7, 8, 9 } } },
+                new TerrainPatchPacket { SenderId = 2, TerrainId = guid1, Action = TerrainPatchAction.SetChunkMaterial, PatchX = 1, PatchZ = -2, ChunkX = 3, ChunkZ = 0, PatchData = "patch_blob", MaterialId = guid2 }
             };
 
             Assert(packets.Length == Enum.GetValues<PacketId>().Length, $"Test should cover every PacketId enum value (expected {Enum.GetValues<PacketId>().Length}, got {packets.Length}).");
@@ -148,6 +150,12 @@ namespace FlaxCollaborate.Tests
                     Assert(sh.InSync && sh.Summary == "In Sync" && sh.ExpectedSequence == 1042L, "SyncHealthPacket roundtrip failed");
                 else if (decoded is SceneLifecyclePacket sl)
                     Assert(sl.IsOpened && sl.SceneId == guid1 && sl.Scene != null && sl.Scene.Name == "Sub", "SceneLifecyclePacket roundtrip failed");
+                else if (decoded is ActorPropertiesPacket ap)
+                    Assert(ap.IsPartialPatch && ap.ActorId == guid1 && ap.ActorJson == "{\"Name\":\"Renamed\"}", "ActorPropertiesPacket roundtrip failed");
+                else if (decoded is ScriptPropertiesPacket sp)
+                    Assert(sp.IsPartialPatch && sp.ActorId == guid1 && sp.ScriptId == guid2 && sp.ScriptJson == "{\"Speed\":5}", "ScriptPropertiesPacket roundtrip failed");
+                else if (decoded is TerrainPatchPacket tp)
+                    Assert(tp.TerrainId == guid1 && tp.Action == TerrainPatchAction.SetChunkMaterial && tp.PatchX == 1 && tp.PatchZ == -2 && tp.ChunkX == 3 && tp.ChunkZ == 0 && tp.PatchData == "patch_blob" && tp.MaterialId == guid2, "TerrainPatchPacket roundtrip failed");
 
                 var eof = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
                 Assert(eof == null, "Expected null on clean EOF");
@@ -1655,6 +1663,276 @@ namespace FlaxCollaborate.Tests
             {
                 foreach (var c in clients)
                     c.Stop();
+                server1.Stop();
+                server2.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplayAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server1 = new DedicatedRoomServer(_ => { });
+            var server2 = new DedicatedRoomServer(_ => { });
+            var hostServer = new CollaborateServer();
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+            var c3 = new CollaborateClient();
+            var cLate = new CollaborateClient();
+            var cHostPeer = new CollaborateClient();
+
+            try
+            {
+                // Part 1: DedicatedRoomServer live delivery, live late-join catchup, and restart persistence
+                var (started1, errStart1) = await server1.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started1, $"Server 1 start failed: {errStart1}");
+
+                var c1SeedRequests = new List<ServerSeedRequestPacket>();
+                var c2Received = new List<Packet>();
+                var c3Received = new List<Packet>();
+                var cLateReceived = new List<Packet>();
+                c1.PacketReceived += (p, _) => { if (p is ServerSeedRequestPacket sr) lock (c1SeedRequests) c1SeedRequests.Add(sr); };
+                c2.PacketReceived += (p, _) => { lock (c2Received) c2Received.Add(p); };
+                c3.PacketReceived += (p, _) => { lock (c3Received) c3Received.Add(p); };
+                cLate.PacketReceived += (p, _) => { lock (cLateReceived) cLateReceived.Add(p); };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Author", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok1, $"c1 connect failed: {err1}");
+                await WaitUntilAsync(() => { lock (c1SeedRequests) return c1SeedRequests.Count == 1; }, description: "c1 seed request");
+
+                Guid sceneId = Guid.NewGuid();
+                Guid actorId = Guid.NewGuid();
+                Guid scriptId = Guid.NewGuid();
+                Guid terrainId = Guid.NewGuid();
+                Guid matId = Guid.NewGuid();
+
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId, Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1, 2, 3 } }
+                    }
+                });
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "LivePeer", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok2, $"c2 connect failed: {err2}");
+                await WaitUntilAsync(() =>
+                {
+                    lock (c2Received)
+                        return c2Received.Any(p => p is SceneSnapshotPacket) && !c2.IsCatchingUp;
+                }, description: "c2 receives initial snapshot");
+
+                c1.SendPacket(new ActorPropertiesPacket
+                {
+                    ActorId = actorId,
+                    ActorJson = "{\"Brightness\":4.5}",
+                    Name = "SunLight",
+                    IsActive = true,
+                    IsPartialPatch = true
+                });
+                c1.SendPacket(new ActorPropertiesPacket
+                {
+                    ActorId = actorId,
+                    ActorJson = "{\"Name\":\"SunLightFull\",\"Brightness\":8.0}",
+                    Name = "SunLightFull",
+                    IsActive = false,
+                    IsPartialPatch = false
+                });
+                c1.SendPacket(new ScriptPropertiesPacket
+                {
+                    ActorId = actorId,
+                    ScriptId = scriptId,
+                    Enabled = true,
+                    OrderInParent = 2,
+                    ScriptJson = "{\"Speed\":12.5}",
+                    IsPartialPatch = true
+                });
+                c1.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.AddOrUpdatePatch,
+                    PatchX = 0,
+                    PatchZ = 0,
+                    PatchData = "height_data_v1"
+                });
+                c1.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.SetChunkMaterial,
+                    PatchX = 0,
+                    PatchZ = 0,
+                    ChunkX = 1,
+                    ChunkZ = 2,
+                    MaterialId = matId
+                });
+                c1.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.DeletePatch,
+                    PatchX = 1,
+                    PatchZ = -1
+                });
+
+                void AssertMutationPackets(List<Packet> received, string label)
+                {
+                    List<Packet> snapshot;
+                    lock (received)
+                        snapshot = received.ToList();
+
+                    var actorProps = snapshot.OfType<ActorPropertiesPacket>().ToList();
+                    var scriptProps = snapshot.OfType<ScriptPropertiesPacket>().ToList();
+                    var patches = snapshot.OfType<TerrainPatchPacket>().ToList();
+
+                    Assert(actorProps.Count == 2, $"{label}: expected 2 ActorPropertiesPacket, got {actorProps.Count}");
+                    Assert(actorProps[0].ActorId == actorId && actorProps[0].IsPartialPatch && actorProps[0].ActorJson == "{\"Brightness\":4.5}" && actorProps[0].Name == "SunLight" && actorProps[0].IsActive, $"{label}: actorProps[0] mismatch");
+                    Assert(actorProps[1].ActorId == actorId && !actorProps[1].IsPartialPatch && actorProps[1].ActorJson == "{\"Name\":\"SunLightFull\",\"Brightness\":8.0}" && actorProps[1].Name == "SunLightFull" && !actorProps[1].IsActive, $"{label}: actorProps[1] mismatch");
+
+                    Assert(scriptProps.Count == 1, $"{label}: expected 1 ScriptPropertiesPacket, got {scriptProps.Count}");
+                    Assert(scriptProps[0].ActorId == actorId && scriptProps[0].ScriptId == scriptId && scriptProps[0].Enabled && scriptProps[0].OrderInParent == 2 && scriptProps[0].IsPartialPatch && scriptProps[0].ScriptJson == "{\"Speed\":12.5}", $"{label}: scriptProps[0] mismatch");
+
+                    Assert(patches.Count == 3, $"{label}: expected 3 TerrainPatchPacket, got {patches.Count}");
+                    Assert(patches[0].TerrainId == terrainId && patches[0].Action == TerrainPatchAction.AddOrUpdatePatch && patches[0].PatchX == 0 && patches[0].PatchZ == 0 && patches[0].PatchData == "height_data_v1", $"{label}: patches[0] mismatch");
+                    Assert(patches[1].TerrainId == terrainId && patches[1].Action == TerrainPatchAction.SetChunkMaterial && patches[1].PatchX == 0 && patches[1].PatchZ == 0 && patches[1].ChunkX == 1 && patches[1].ChunkZ == 2 && patches[1].MaterialId == matId, $"{label}: patches[1] mismatch");
+                    Assert(patches[2].TerrainId == terrainId && patches[2].Action == TerrainPatchAction.DeletePatch && patches[2].PatchX == 1 && patches[2].PatchZ == -1, $"{label}: patches[2] mismatch");
+                }
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (c2Received)
+                    {
+                        return c2Received.OfType<ActorPropertiesPacket>().Count() == 2
+                            && c2Received.OfType<ScriptPropertiesPacket>().Count() == 1
+                            && c2Received.OfType<TerrainPatchPacket>().Count() == 3;
+                    }
+                }, description: "c2 receives all property and terrain patch packets live");
+                AssertMutationPackets(c2Received, "c2 live");
+
+                // Connect live late-joiner c3 before server1 stops
+                var (ok3, err3) = await c3.ConnectAsync(new SessionConfig { Username = "LiveLateJoiner", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok3, $"c3 connect failed: {err3}");
+                await WaitUntilAsync(() =>
+                {
+                    lock (c3Received)
+                    {
+                        return c3Received.OfType<SceneSnapshotPacket>().Any()
+                            && !c3.IsCatchingUp
+                            && c3Received.OfType<ActorPropertiesPacket>().Count() == 2
+                            && c3Received.OfType<ScriptPropertiesPacket>().Count() == 1
+                            && c3Received.OfType<TerrainPatchPacket>().Count() == 3;
+                    }
+                }, description: "c3 catches up to all property and terrain patch packets live");
+                AssertMutationPackets(c3Received, "c3 live late-join");
+
+                c1.Stop();
+                c2.Stop();
+                c3.Stop();
+                server1.Stop();
+
+                // Restart server2 on the same dataDir and verify late-join replay
+                var (started2, errStart2) = await server2.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started2, $"Server 2 restart failed: {errStart2}");
+
+                var (okLate, errLate) = await cLate.ConnectAsync(new SessionConfig { Username = "PostRestartJoiner", Host = "127.0.0.1", Port = server2.BoundPort });
+                Assert(okLate, $"cLate connect failed: {errLate}");
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (cLateReceived)
+                    {
+                        return cLateReceived.OfType<SceneSnapshotPacket>().Any()
+                            && !cLate.IsCatchingUp
+                            && cLateReceived.OfType<ActorPropertiesPacket>().Count() == 2
+                            && cLateReceived.OfType<ScriptPropertiesPacket>().Count() == 1
+                            && cLateReceived.OfType<TerrainPatchPacket>().Count() == 3;
+                    }
+                }, description: "cLate replays all property and terrain patch packets after restart");
+                AssertMutationPackets(cLateReceived, "cLate post-restart");
+
+                // Part 2: CollaborateServer sequence increment rules for IsSceneMutationPacket
+                var (hostStarted, hostErr) = await hostServer.StartAsync(new SessionConfig { Username = "Host", Host = "127.0.0.1", Port = 0 }, IPAddress.Loopback);
+                Assert(hostStarted, $"CollaborateServer start failed: {hostErr}");
+
+                var peerPackets = new List<Packet>();
+                cHostPeer.PacketReceived += (p, _) => { lock (peerPackets) peerPackets.Add(p); };
+                var (peerOk, peerErr) = await cHostPeer.ConnectAsync(new SessionConfig { Username = "Peer", Host = "127.0.0.1", Port = hostServer.BoundPort });
+                Assert(peerOk, $"cHostPeer connect failed: {peerErr}");
+
+                hostServer.SendPacket(new ActorTransformPacket
+                {
+                    ActorIds = new[] { actorId },
+                    LocalTransforms = new[] { new NetTransform() },
+                    IsFinal = false
+                });
+                hostServer.SendPacket(new ActorTransformPacket
+                {
+                    ActorIds = new[] { actorId },
+                    LocalTransforms = new[] { new NetTransform() },
+                    IsFinal = true
+                });
+                hostServer.SendPacket(new ActorPropertiesPacket
+                {
+                    ActorId = actorId,
+                    ActorJson = "{\"Brightness\":9.0}",
+                    IsPartialPatch = true
+                });
+                hostServer.SendPacket(new ScriptPropertiesPacket
+                {
+                    ActorId = actorId,
+                    ScriptId = scriptId,
+                    Enabled = true,
+                    OrderInParent = 0,
+                    ScriptJson = "{\"Speed\":4.0}",
+                    IsPartialPatch = true
+                });
+                hostServer.SendPacket(new TerrainPatchPacket
+                {
+                    TerrainId = terrainId,
+                    Action = TerrainPatchAction.AddOrUpdatePatch,
+                    PatchX = 2,
+                    PatchZ = 3,
+                    PatchData = "p23"
+                });
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (peerPackets)
+                        return peerPackets.OfType<TerrainPatchPacket>().Any();
+                }, description: "peer receives host mutations");
+
+                List<Packet> hostOrdered;
+                lock (peerPackets)
+                    hostOrdered = peerPackets.Where(p => p is ActorTransformPacket || p is ActorPropertiesPacket || p is ScriptPropertiesPacket || p is TerrainPatchPacket).ToList();
+
+                Assert(hostOrdered.Count == 5, $"Expected 5 host packets, got {hostOrdered.Count}");
+                Assert(hostOrdered[0].Sequence == 0, $"Non-final ActorTransformPacket should have Sequence 0, got {hostOrdered[0].Sequence}");
+                Assert(hostOrdered[1].Sequence == 1, $"Final ActorTransformPacket should have Sequence 1, got {hostOrdered[1].Sequence}");
+                Assert(hostOrdered[2].Sequence == 2, $"ActorPropertiesPacket should have Sequence 2, got {hostOrdered[2].Sequence}");
+                Assert(hostOrdered[3].Sequence == 3, $"ScriptPropertiesPacket should have Sequence 3, got {hostOrdered[3].Sequence}");
+                Assert(hostOrdered[4].Sequence == 4, $"TerrainPatchPacket should have Sequence 4, got {hostOrdered[4].Sequence}");
+                Assert(hostServer.LastAppliedSequence == 4, $"Expected hostServer.LastAppliedSequence == 4, got {hostServer.LastAppliedSequence}");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                c3.Stop();
+                cLate.Stop();
+                cHostPeer.Stop();
+                hostServer.Stop();
                 server1.Stop();
                 server2.Stop();
                 DeleteTempDataDir(dataDir);

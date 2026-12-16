@@ -46,6 +46,7 @@ namespace FlaxCollaborate.Protocol
         SceneChecksum = 66,
         SyncHealth = 67,
         SceneLifecycle = 68,
+        TerrainPatch = 69,
 
         // Script Drafts
         ScriptManifest = 90,

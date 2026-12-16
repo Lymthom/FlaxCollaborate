@@ -1242,6 +1242,7 @@ namespace FlaxCollaborate.Server
                 case PacketId.ScriptProperties:
                 case PacketId.ActorPrefabLink:
                 case PacketId.SceneLifecycle:
+                case PacketId.TerrainPatch:
                     return true;
                 case PacketId.ActorTransform:
                     return ((ActorTransformPacket)packet).IsFinal;

@@ -166,6 +166,17 @@ namespace FlaxCollaborate.Sync
                     break;
                 }
 
+                case TerrainPatchPacket terrainPatch:
+                {
+                    if (terrainPatch.Action == TerrainPatchAction.SetChunkMaterial
+                        && terrainPatch.MaterialId != Guid.Empty
+                        && !IsAssetAvailableLocally(terrainPatch.MaterialId))
+                    {
+                        tracked.Add(new MissingAssetRecord(terrainPatch.MaterialId, terrainPatch.TerrainId, "Terrain.ChunkOverrideMaterial"));
+                    }
+                    break;
+                }
+
                 case ScriptRemovedPacket scriptRemoved:
                 {
                     if (scriptRemoved.ScriptId != Guid.Empty)

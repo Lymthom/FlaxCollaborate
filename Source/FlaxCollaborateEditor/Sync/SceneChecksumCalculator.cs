@@ -4,6 +4,8 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using FlaxEngine;
+using FlaxEngine.Json;
+using Newtonsoft.Json.Linq;
 
 namespace FlaxCollaborate.Sync
 {
@@ -35,15 +37,17 @@ namespace FlaxCollaborate.Sync
 
             actors.Sort((a, b) => a.ID.CompareTo(b.ID));
 
-            var sb = new StringBuilder(actors.Count * 192 + scenes.Count * 40);
+            var sb = new StringBuilder(actors.Count * 256 + scenes.Count * 128);
             for (int i = 0; i < scenes.Count; i++)
             {
                 sb.Append("S|")
-                  .Append(scenes[i].ID.ToString("N"))
+                  .Append(scenes[i].ID.ToString("N")).Append('|')
+                  .Append(scenes[i].Name ?? string.Empty)
                   .Append('\n');
             }
 
             var scriptScratch = new List<Script>();
+            var tagScratch = new List<string>();
             for (int i = 0; i < actors.Count; i++)
             {
                 Actor actor = actors[i];
@@ -66,7 +70,20 @@ namespace FlaxCollaborate.Sync
 
                 sb.Append(((uint)actor.StaticFlags).ToString(CultureInfo.InvariantCulture)).Append('|')
                   .Append(actor.Layer.ToString(CultureInfo.InvariantCulture)).Append('|')
-                  .Append(actor.PrefabID.ToString("N")).Append('\n');
+                  .Append(((uint)actor.HideFlags).ToString(CultureInfo.InvariantCulture)).Append('|')
+                  .Append(actor.PrefabID.ToString("N")).Append('|')
+                  .Append(actor.PrefabObjectID.ToString("N")).Append('|');
+
+                tagScratch.Clear();
+                var tags = actor.Tags;
+                if (tags != null)
+                {
+                    for (int j = 0; j < tags.Length; j++)
+                        tagScratch.Add(tags[j].ToString());
+                    tagScratch.Sort(StringComparer.Ordinal);
+                }
+                sb.Append(string.Join(",", tagScratch)).Append('|')
+                  .Append(CanonicalizeJson(actor.ToJson(), ActorSkippedJsonKeys)).Append('\n');
 
                 Script[] scripts = actor.Scripts;
                 if (scripts != null && scripts.Length > 0)
@@ -88,7 +105,8 @@ namespace FlaxCollaborate.Sync
                           .Append(script.ID.ToString("N")).Append('|')
                           .Append(script.TypeName ?? string.Empty).Append('|')
                           .Append(script.Enabled ? '1' : '0').Append('|')
-                          .Append(script.OrderInParent.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                          .Append(script.OrderInParent.ToString(CultureInfo.InvariantCulture)).Append('|')
+                          .Append(CanonicalizeJson(JsonSerializer.Serialize(script), ScriptSkippedJsonKeys)).Append('\n');
                     }
                 }
             }
@@ -159,6 +177,73 @@ namespace FlaxCollaborate.Sync
             if (rounded == 0.0)
                 rounded = 0.0;
             return rounded.ToString("F3", CultureInfo.InvariantCulture);
+        }
+
+        private const int MaxCanonicalJsonLength = 1_048_576;
+
+        private static readonly HashSet<string> ActorSkippedJsonKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ID", "ParentID", "OrderInParent", "Name", "IsActive",
+            "Transform", "LocalTransform", "StaticFlags", "Layer",
+            "PrefabID", "PrefabObjectID", "HideFlags", "Tags"
+        };
+
+        private static readonly HashSet<string> ScriptSkippedJsonKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ID", "ParentID", "OrderInParent", "Name", "Enabled",
+            "PrefabID", "PrefabObjectID", "TypeName"
+        };
+
+        private static string CanonicalizeJson(string json, HashSet<string> skippedRootKeys)
+        {
+            if (string.IsNullOrEmpty(json) || json.Length > MaxCanonicalJsonLength)
+                return string.Empty;
+
+            try
+            {
+                JToken token = JToken.Parse(json);
+                JToken normalized = NormalizeToken(token, skippedRootKeys);
+                return normalized.ToString(Newtonsoft.Json.Formatting.None);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static JToken NormalizeToken(JToken token, HashSet<string> skippedKeys)
+        {
+            switch (token.Type)
+            {
+                case JTokenType.Object:
+                {
+                    var obj = (JObject)token;
+                    var sorted = new JObject();
+                    var props = new List<JProperty>(obj.Properties());
+                    props.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                    for (int i = 0; i < props.Count; i++)
+                    {
+                        if (skippedKeys != null && skippedKeys.Contains(props[i].Name))
+                            continue;
+                        sorted.Add(props[i].Name, NormalizeToken(props[i].Value, null));
+                    }
+                    return sorted;
+                }
+                case JTokenType.Array:
+                {
+                    var arr = (JArray)token;
+                    var result = new JArray();
+                    for (int i = 0; i < arr.Count; i++)
+                        result.Add(NormalizeToken(arr[i], null));
+                    return result;
+                }
+                case JTokenType.Float:
+                {
+                    return new JValue(FormatQuantized(token.Value<double>()));
+                }
+                default:
+                    return token.DeepClone();
+            }
         }
     }
 }

@@ -64,6 +64,7 @@ namespace FlaxCollaborate.Protocol
             { PacketId.SceneChecksum, () => new SceneChecksumPacket() },
             { PacketId.SyncHealth, () => new SyncHealthPacket() },
             { PacketId.SceneLifecycle, () => new SceneLifecyclePacket() },
+            { PacketId.TerrainPatch, () => new TerrainPatchPacket() },
 
             // Script Drafts
             { PacketId.ScriptManifest, () => new ScriptManifestPacket() },

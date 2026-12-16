@@ -1301,9 +1301,11 @@ namespace FlaxCollaborate.Networking
 
         private static bool IsSceneMutationPacket(Packet packet)
         {
+            if (packet is ActorTransformPacket transform)
+                return transform.IsFinal;
+
             return packet is ActorSpawnedPacket
                 || packet is ActorDeletedPacket
-                || packet is ActorTransformPacket
                 || packet is ActorParentChangedPacket
                 || packet is ActorOrderChangedPacket
                 || packet is ActorNameChangedPacket
@@ -1313,7 +1315,8 @@ namespace FlaxCollaborate.Networking
                 || packet is ScriptRemovedPacket
                 || packet is ScriptPropertiesPacket
                 || packet is ActorPrefabLinkPacket
-                || packet is SceneLifecyclePacket;
+                || packet is SceneLifecyclePacket
+                || packet is TerrainPatchPacket;
         }
 
         private void EmitLog(string message)

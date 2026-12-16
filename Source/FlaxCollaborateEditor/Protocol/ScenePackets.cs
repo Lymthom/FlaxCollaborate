@@ -560,4 +560,49 @@ namespace FlaxCollaborate.Protocol
             }
         }
     }
+
+    public enum TerrainPatchAction : byte
+    {
+        AddOrUpdatePatch = 0,
+        DeletePatch = 1,
+        SetChunkMaterial = 2,
+    }
+
+    public sealed class TerrainPatchPacket : Packet
+    {
+        public override PacketId Id => PacketId.TerrainPatch;
+
+        public Guid TerrainId { get; set; }
+        public TerrainPatchAction Action { get; set; }
+        public int PatchX { get; set; }
+        public int PatchZ { get; set; }
+        public int ChunkX { get; set; }
+        public int ChunkZ { get; set; }
+        public string PatchData { get; set; }
+        public Guid MaterialId { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.Write(TerrainId);
+            bw.Write((byte)Action);
+            bw.Write(PatchX);
+            bw.Write(PatchZ);
+            bw.Write(ChunkX);
+            bw.Write(ChunkZ);
+            bw.WriteNullableString(PatchData);
+            bw.Write(MaterialId);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            TerrainId = br.ReadGuid();
+            Action = (TerrainPatchAction)br.ReadByte();
+            PatchX = br.ReadInt32();
+            PatchZ = br.ReadInt32();
+            ChunkX = br.ReadInt32();
+            ChunkZ = br.ReadInt32();
+            PatchData = br.ReadNullableString();
+            MaterialId = br.ReadGuid();
+        }
+    }
 }
