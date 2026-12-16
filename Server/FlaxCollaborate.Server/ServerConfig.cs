@@ -58,6 +58,8 @@ namespace FlaxCollaborate.Server
                     config = loaded;
             }
 
+            ApplyEnvironmentVariables(config);
+
             for (int i = 0; i < args.Length; i++)
             {
                 string arg = args[i];
@@ -109,6 +111,36 @@ namespace FlaxCollaborate.Server
             config.Password ??= string.Empty;
             config.DataDir = string.IsNullOrWhiteSpace(config.DataDir) ? "./data" : config.DataDir;
             return config;
+        }
+
+        private static void ApplyEnvironmentVariables(ServerConfig config)
+        {
+            string bind = Environment.GetEnvironmentVariable("FLAX_COLLAB_BIND");
+            if (!string.IsNullOrWhiteSpace(bind))
+                config.BindAddress = bind.Trim();
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("FLAX_COLLAB_PORT"), out int port) && port > 0 && port <= 65535)
+                config.Port = port;
+
+            string password = Environment.GetEnvironmentVariable("FLAX_COLLAB_PASSWORD");
+            if (password != null)
+                config.Password = password;
+
+            string dataDir = Environment.GetEnvironmentVariable("FLAX_COLLAB_DATA_DIR");
+            if (!string.IsNullOrWhiteSpace(dataDir))
+                config.DataDir = dataDir.Trim();
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("FLAX_COLLAB_CHECKPOINT_INTERVAL"), out int cpInterval) && cpInterval >= 0)
+                config.CheckpointIntervalSeconds = cpInterval;
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("FLAX_COLLAB_CHECKPOINT_DELTAS"), out int cpDeltas) && cpDeltas >= 0)
+                config.CheckpointDeltaThreshold = cpDeltas;
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("FLAX_COLLAB_HEARTBEAT_INTERVAL"), out int hbInterval) && hbInterval > 0)
+                config.HeartbeatIntervalMs = hbInterval;
+
+            if (int.TryParse(Environment.GetEnvironmentVariable("FLAX_COLLAB_HEARTBEAT_TIMEOUT"), out int hbTimeout) && hbTimeout > 0)
+                config.HeartbeatTimeoutMs = hbTimeout;
         }
 
         private static string ResolveConfigPath(string explicitConfigPath)

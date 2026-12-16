@@ -99,23 +99,23 @@ sudo systemctl status flaxcollaborate
 sudo journalctl -u flaxcollaborate -f
 ```
 
-### Option 3: Docker
+### Option 3: Docker & Portainer (Docker Compose)
 
-Build the image from the **repository root** (so the build context includes `Source/FlaxCollaborateEditor/Protocol`, `Source/FlaxCollaborateEditor/Networking`, and `Server/FlaxCollaborate.Server`):
+A root [`docker-compose.yml`](../../docker-compose.yml) is included for one-click import into **Portainer** (Stacks → **Add stack** → **Repository**, pointing to `docker-compose.yml`):
+
+- **Environment variables** you can set in Portainer:
+  - `FLAX_COLLAB_PORT` (default `25874`)
+  - `FLAX_COLLAB_PASSWORD` (default empty = open)
+  - `FLAX_COLLAB_CHECKPOINT_INTERVAL` (default `60`)
+  - `FLAX_COLLAB_CHECKPOINT_DELTAS` (default `50`)
+  - `FLAX_COLLAB_HEARTBEAT_INTERVAL` (default `5000`)
+  - `FLAX_COLLAB_HEARTBEAT_TIMEOUT` (default `15000`)
+- Persists room state in the named volume `flaxcollaborate_data` mounted at `/data`.
+
+Or build and run manually with Docker from the **repository root**:
 
 ```bash
-docker build -f Server/FlaxCollaborate.Server/Dockerfile -t flaxcollaborate-server .
-```
-
-Run with persistent `/data` volume:
-
-```bash
-docker run -d \
-  --name flaxcollaborate \
-  --restart unless-stopped \
-  -p 25874:25874/tcp \
-  -v flaxcollaborate-data:/data \
-  flaxcollaborate-server
+docker compose up -d --build
 ```
 
 To supply a custom `server.config.json`, mount it into the container and pass `--config`:

@@ -1,0 +1,21 @@
+services:
+  flaxcollaborate:
+    container_name: flaxcollaborate-server
+    build:
+      context: .
+      dockerfile: Server/FlaxCollaborate.Server/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${FLAX_COLLAB_PORT:-25874}:25874/tcp"
+    environment:
+      FLAX_COLLAB_PASSWORD: "${FLAX_COLLAB_PASSWORD:-}"
+      FLAX_COLLAB_CHECKPOINT_INTERVAL: "${FLAX_COLLAB_CHECKPOINT_INTERVAL:-60}"
+      FLAX_COLLAB_CHECKPOINT_DELTAS: "${FLAX_COLLAB_CHECKPOINT_DELTAS:-50}"
+      FLAX_COLLAB_HEARTBEAT_INTERVAL: "${FLAX_COLLAB_HEARTBEAT_INTERVAL:-5000}"
+      FLAX_COLLAB_HEARTBEAT_TIMEOUT: "${FLAX_COLLAB_HEARTBEAT_TIMEOUT:-15000}"
+    volumes:
+      - flaxcollaborate_data:/data
+
+volumes:
+  flaxcollaborate_data:
