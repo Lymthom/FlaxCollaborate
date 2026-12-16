@@ -24,7 +24,10 @@ namespace FlaxCollaborate
         private readonly Dictionary<int, PeerSelectionOutline> _peerOutlines = new Dictionary<int, PeerSelectionOutline>();
 
         private ICollaborateSession _session;
-        private SessionConfig _lastConfig = new SessionConfig();
+        private SessionConfig _lastConfig = new SessionConfig
+        {
+            Username = !string.IsNullOrWhiteSpace(Environment.UserName) ? Environment.UserName : "User"
+        };
         private PeerCameraRenderer _cameraRenderer;
         private ViewportPresenceOverlay _presenceOverlay;
         private CameraFollowController _cameraFollow;

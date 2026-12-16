@@ -58,6 +58,7 @@ namespace FlaxCollaborate.UI
             var filterBar = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(6, 6, 6, 28),
                 Height = 28,
                 AutoSize = false,
@@ -81,6 +82,7 @@ namespace FlaxCollaborate.UI
             _feedList = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(6, 6, 4, 4),
                 AutoSize = true,
                 Spacing = 4,
@@ -220,6 +222,7 @@ namespace FlaxCollaborate.UI
             var label = new Label
             {
                 Text = text,
+                Pivot = Float2.Zero,
                 AutoHeight = true,
                 Wrapping = TextWrapping.WrapWords,
                 HorizontalAlignment = TextAlignment.Near,

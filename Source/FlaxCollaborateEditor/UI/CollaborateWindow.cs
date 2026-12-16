@@ -38,6 +38,10 @@ namespace FlaxCollaborate.UI
             {
                 AnchorPreset = AnchorPresets.StretchAll,
                 Offsets = Margin.Zero,
+                TabsSize = new Float2(115, 28),
+                AutoTabsSize = true,
+                TabsTextHorizontalAlignment = TextAlignment.Center,
+                TabsTextVerticalAlignment = TextAlignment.Center,
                 Parent = this
             };
 
@@ -55,7 +59,7 @@ namespace FlaxCollaborate.UI
         }
 
         /// <inheritdoc />
-        public override Float2 DefaultSize => new Float2(480, 620);
+        public override Float2 DefaultSize => new Float2(500, 620);
 
         /// <inheritdoc />
         protected override void OnShow()

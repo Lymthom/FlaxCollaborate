@@ -35,6 +35,7 @@ namespace FlaxCollaborate.UI
             _listPanel = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(6, 6, 6, 6),
                 AutoSize = true,
                 Spacing = 4,
@@ -45,6 +46,7 @@ namespace FlaxCollaborate.UI
             {
                 Text = "Not connected to a session.",
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(10, 10, 12, 0),
                 Height = 22,
                 TextColor = Style.Current.ForegroundGrey,
@@ -86,6 +88,7 @@ namespace FlaxCollaborate.UI
             var row = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 30,
                 AutoSize = false,
                 ControlChildSize = false,

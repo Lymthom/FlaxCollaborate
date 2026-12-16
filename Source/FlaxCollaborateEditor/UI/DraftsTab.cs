@@ -34,6 +34,7 @@ namespace FlaxCollaborate.UI
             var toolbar = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(6, 6, 6, 28),
                 Height = 28,
                 AutoSize = false,
@@ -101,6 +102,7 @@ namespace FlaxCollaborate.UI
             _listPanel = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(6, 6, 4, 6),
                 AutoSize = true,
                 Spacing = 4,
@@ -111,8 +113,10 @@ namespace FlaxCollaborate.UI
             {
                 Text = "No pending script drafts.",
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Offsets = new Margin(10, 10, 44, 0),
                 Height = 22,
+                HorizontalAlignment = TextAlignment.Near,
                 TextColor = Style.Current.ForegroundGrey,
                 Parent = this
             };
@@ -151,6 +155,7 @@ namespace FlaxCollaborate.UI
             var container = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 AutoSize = true,
                 Spacing = 3,
                 Margin = new Margin(6, 6, 4, 4),
@@ -161,6 +166,7 @@ namespace FlaxCollaborate.UI
             var topRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 28,
                 AutoSize = false,
                 ControlChildSize = false,
@@ -175,6 +181,7 @@ namespace FlaxCollaborate.UI
                 TooltipText = item.RelativePath,
                 Width = 170,
                 Height = 22,
+                HorizontalAlignment = TextAlignment.Near,
                 VerticalAlignment = TextAlignment.Center,
                 Parent = topRow
             };
@@ -206,6 +213,7 @@ namespace FlaxCollaborate.UI
             var actionsRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 28,
                 AutoSize = false,
                 ControlChildSize = false,

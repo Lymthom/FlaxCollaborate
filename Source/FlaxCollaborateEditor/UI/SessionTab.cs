@@ -52,7 +52,9 @@ namespace FlaxCollaborate.UI
             var root = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                Offsets = new Margin(8, 8, 8, 8),
+                Pivot = Float2.Zero,
+                Offsets = new Margin(10, 10, 10, 10),
+                Margin = new Margin(4),
                 AutoSize = true,
                 Spacing = 8,
                 Parent = scrollPanel
@@ -64,6 +66,7 @@ namespace FlaxCollaborate.UI
             _connectPanel = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 AutoSize = true,
                 Spacing = 6,
                 Parent = root
@@ -71,7 +74,7 @@ namespace FlaxCollaborate.UI
 
             _usernameBox = new TextBox
             {
-                Text = lastConfig?.Username ?? Environment.UserName,
+                Text = !string.IsNullOrWhiteSpace(lastConfig?.Username) ? lastConfig.Username : Environment.UserName,
                 WatermarkText = "Enter username",
                 Height = 22
             };
@@ -110,6 +113,7 @@ namespace FlaxCollaborate.UI
             var actionRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 30,
                 AutoSize = false,
                 ControlChildSize = false,
@@ -139,6 +143,7 @@ namespace FlaxCollaborate.UI
             _statusLabel = new Label
             {
                 Text = string.Empty,
+                Pivot = Float2.Zero,
                 AutoHeight = true,
                 Wrapping = TextWrapping.WrapWords,
                 TextColor = Style.Current.ForegroundGrey,
@@ -149,6 +154,7 @@ namespace FlaxCollaborate.UI
             _activePanel = new VerticalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 AutoSize = true,
                 Spacing = 6,
                 Visible = false,
@@ -158,6 +164,7 @@ namespace FlaxCollaborate.UI
             _summaryLabel = new Label
             {
                 Text = string.Empty,
+                Pivot = Float2.Zero,
                 AutoHeight = true,
                 Wrapping = TextWrapping.WrapWords,
                 Parent = _activePanel
@@ -166,6 +173,7 @@ namespace FlaxCollaborate.UI
             var activeActions = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 30,
                 AutoSize = false,
                 ControlChildSize = false,
@@ -300,6 +308,7 @@ namespace FlaxCollaborate.UI
             var row = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
                 Height = 28,
                 AutoSize = false,
                 ControlChildSize = false,
@@ -312,11 +321,12 @@ namespace FlaxCollaborate.UI
                 Text = labelText,
                 Width = 85,
                 Height = 22,
+                HorizontalAlignment = TextAlignment.Near,
                 VerticalAlignment = TextAlignment.Center,
                 Parent = row
             };
 
-            inputControl.Width = 210;
+            inputControl.Width = 260;
             inputControl.Parent = row;
         }
     }
