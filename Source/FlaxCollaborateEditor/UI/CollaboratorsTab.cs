@@ -86,7 +86,9 @@ namespace FlaxCollaborate.UI
             var row = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 30,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 6,
                 Margin = new Margin(4, 4, 3, 3),
                 BackgroundColor = Style.Current.BackgroundNormal,

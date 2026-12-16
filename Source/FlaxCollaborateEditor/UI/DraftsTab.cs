@@ -34,9 +34,10 @@ namespace FlaxCollaborate.UI
             var toolbar = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                Offsets = new Margin(6, 6, 6, 0),
-                Height = 26,
-                AutoSize = true,
+                Offsets = new Margin(6, 6, 6, 28),
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 6,
                 Parent = this
             };
@@ -160,7 +161,9 @@ namespace FlaxCollaborate.UI
             var topRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 6,
                 Parent = container
             };
@@ -203,7 +206,9 @@ namespace FlaxCollaborate.UI
             var actionsRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 6,
                 Parent = container
             };

@@ -58,9 +58,10 @@ namespace FlaxCollaborate.UI
             var filterBar = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                Offsets = new Margin(6, 6, 6, 0),
-                Height = 26,
-                AutoSize = true,
+                Offsets = new Margin(6, 6, 6, 28),
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 6,
                 Parent = this
             };

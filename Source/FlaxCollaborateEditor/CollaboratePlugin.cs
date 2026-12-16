@@ -161,7 +161,21 @@ namespace FlaxCollaborate
         /// <inheritdoc />
         public void OpenCollaborateWindow()
         {
-            _window?.FocusOrShow();
+            if (_window == null)
+                return;
+
+            if (_window.IsHidden)
+            {
+                Editor.Windows.Open(_window);
+            }
+            else
+            {
+                _window.SelectTab(true);
+                _window.BringToFront();
+                _window.Focus();
+            }
+
+            _window.RefreshAll();
         }
 
         /// <inheritdoc />

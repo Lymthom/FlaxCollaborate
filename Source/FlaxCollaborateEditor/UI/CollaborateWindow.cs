@@ -2,6 +2,7 @@ using System;
 using FlaxEditor;
 using FlaxEditor.GUI.Tabs;
 using FlaxEditor.Windows;
+using FlaxEngine;
 using FlaxEngine.GUI;
 
 namespace FlaxCollaborate.UI
@@ -49,6 +50,18 @@ namespace FlaxCollaborate.UI
             tabs.AddTab(_collaboratorsTab);
             tabs.AddTab(_draftsTab);
             tabs.AddTab(_chatActivityTab);
+
+            Hide();
+        }
+
+        /// <inheritdoc />
+        public override Float2 DefaultSize => new Float2(480, 620);
+
+        /// <inheritdoc />
+        protected override void OnShow()
+        {
+            base.OnShow();
+            RefreshAll();
         }
 
         /// <summary>Marks all tabs as dirty so they refresh on the next editor update.</summary>

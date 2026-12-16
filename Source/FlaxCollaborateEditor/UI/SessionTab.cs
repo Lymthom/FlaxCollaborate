@@ -110,7 +110,9 @@ namespace FlaxCollaborate.UI
             var actionRow = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 30,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 8,
                 Margin = new Margin(0, 0, 4, 0),
                 Parent = _connectPanel
@@ -164,7 +166,9 @@ namespace FlaxCollaborate.UI
             var activeActions = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 30,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 8,
                 Parent = _activePanel
             };
@@ -296,7 +300,9 @@ namespace FlaxCollaborate.UI
             var row = new HorizontalPanel
             {
                 AnchorPreset = AnchorPresets.HorizontalStretchTop,
-                AutoSize = true,
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
                 Spacing = 8,
                 Parent = parent
             };
