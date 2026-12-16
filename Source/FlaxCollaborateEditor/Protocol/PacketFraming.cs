@@ -58,6 +58,8 @@ namespace FlaxCollaborate.Protocol
             { PacketId.ScriptRemoved, () => new ScriptRemovedPacket() },
             { PacketId.ScriptProperties, () => new ScriptPropertiesPacket() },
             { PacketId.ActorPrefabLink, () => new ActorPrefabLinkPacket() },
+            { PacketId.ServerSeedRequest, () => new ServerSeedRequestPacket() },
+            { PacketId.SceneSnapshotUpload, () => new SceneSnapshotUploadPacket() },
 
             // Script Drafts
             { PacketId.ScriptManifest, () => new ScriptManifestPacket() },
@@ -66,7 +68,8 @@ namespace FlaxCollaborate.Protocol
             { PacketId.ScriptCommitted, () => new ScriptCommittedPacket() },
             { PacketId.ScriptCommitConflict, () => new ScriptCommitConflictPacket() },
             { PacketId.ScriptPullRequest, () => new ScriptPullRequestPacket() },
-            { PacketId.ScriptPullResponse, () => new ScriptPullResponsePacket() }
+            { PacketId.ScriptPullResponse, () => new ScriptPullResponsePacket() },
+            { PacketId.ScriptManifestUpload, () => new ScriptManifestUploadPacket() }
         };
 
         public static Packet Create(PacketId id)

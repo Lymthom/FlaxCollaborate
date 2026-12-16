@@ -93,6 +93,8 @@ namespace FlaxCollaborate.Networking
         public int BoundPort { get; private set; }
         public bool IsRunning { get { lock (_stateLock) return _isRunning; } }
         public bool IsHost => true;
+        public bool IsDedicatedServer => false;
+        public bool ServerHasState => true;
         public CollaboratorInfo LocalUser { get; private set; }
         public SessionConfig Config { get; private set; }
         public int LocalPingMs => 0;
@@ -623,7 +625,9 @@ namespace FlaxCollaborate.Networking
                     RejectReason = null,
                     AssignedUserId = assignedId,
                     HostName = LocalUser.Name,
-                    ProtocolVersion = ProtocolConstants.ProtocolVersion
+                    ProtocolVersion = ProtocolConstants.ProtocolVersion,
+                    IsDedicatedServer = false,
+                    ServerHasState = true
                 }), serverCt).ConfigureAwait(false);
 
                 // 2. Full users list

@@ -29,6 +29,9 @@ namespace FlaxCollaborate.UI
         /// <summary>Gets a value indicating whether the local editor is hosting the active session.</summary>
         bool IsHosting { get; }
 
+        /// <summary>Gets a value indicating whether the local editor is connected to a dedicated headless server.</summary>
+        bool IsConnectedToDedicatedServer { get; }
+
         /// <summary>Starts hosting a new collaboration session with the specified configuration.</summary>
         Task<(bool ok, string error)> StartHostAsync(SessionConfig config);
 
@@ -43,6 +46,9 @@ namespace FlaxCollaborate.UI
 
         /// <summary>Requests saving all open scenes.</summary>
         void RequestSave();
+
+        /// <summary>Replaces the dedicated server's stored scene and script state with the local editor's state.</summary>
+        void ResetDedicatedServerFromLocal();
 
         /// <summary>Opens or focuses the Team Create editor window.</summary>
         void OpenCollaborateWindow();

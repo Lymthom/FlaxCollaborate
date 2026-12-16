@@ -11,6 +11,8 @@ namespace FlaxCollaborate.Networking
     {
         bool IsRunning { get; }
         bool IsHost { get; }
+        bool IsDedicatedServer { get; }
+        bool ServerHasState { get; }
         CollaboratorInfo LocalUser { get; }
         SessionConfig Config { get; }
         int LocalPingMs { get; }

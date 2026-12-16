@@ -66,6 +66,64 @@ namespace FlaxCollaborate.Protocol
         }
     }
 
+    public sealed class ServerSeedRequestPacket : Packet
+    {
+        public override PacketId Id => PacketId.ServerSeedRequest;
+
+        public bool IsInitialSeed { get; set; }
+        public string Reason { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.Write(IsInitialSeed);
+            bw.WriteNullableString(Reason);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            IsInitialSeed = br.ReadBoolean();
+            Reason = br.ReadNullableString();
+        }
+    }
+
+    public sealed class SceneSnapshotUploadPacket : Packet
+    {
+        public override PacketId Id => PacketId.SceneSnapshotUpload;
+
+        public List<SceneEntryDto> Scenes { get; set; } = new List<SceneEntryDto>();
+        public bool ResetRoom { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            if (Scenes == null)
+            {
+                bw.Write(0);
+            }
+            else
+            {
+                bw.Write(Scenes.Count);
+                for (int i = 0; i < Scenes.Count; i++)
+                {
+                    Scenes[i].Write(bw);
+                }
+            }
+            bw.Write(ResetRoom);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            Scenes = new List<SceneEntryDto>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var entry = new SceneEntryDto();
+                entry.Read(br);
+                Scenes.Add(entry);
+            }
+            ResetRoom = br.ReadBoolean();
+        }
+    }
+
     public sealed class ResyncRequestPacket : Packet
     {
         public override PacketId Id => PacketId.ResyncRequest;

@@ -368,6 +368,43 @@ namespace FlaxCollaborate.Sync
         }
 
         /// <summary>
+        /// Captures all tracked local <c>.cs</c> files with their full UTF-8 contents for seeding or resetting a dedicated server.
+        /// </summary>
+        public List<ScriptFileContentDto> BuildFullScriptFilesSnapshot()
+        {
+            RefreshLocalFiles();
+
+            var list = new List<ScriptFileContentDto>();
+            string author = _session?.LocalUser?.Name ?? string.Empty;
+
+            lock (_lock)
+            {
+                foreach (ScriptDraftItem item in _items.Values)
+                {
+                    if (string.IsNullOrEmpty(item.LocalSha256))
+                        continue;
+
+                    string fullPath = ToFullPath(item.RelativePath);
+                    if (!File.Exists(fullPath))
+                        continue;
+
+                    string content = File.ReadAllText(fullPath, Encoding.UTF8);
+                    list.Add(new ScriptFileContentDto
+                    {
+                        RelativePath = item.RelativePath,
+                        Sha256 = item.LocalSha256,
+                        Revision = Math.Max(1, item.HostRevision),
+                        ContentUtf8 = content,
+                        IsDeleted = false,
+                        LastAuthor = author
+                    });
+                }
+            }
+
+            return list;
+        }
+
+        /// <summary>
         /// Processes the host's script manifest on a client and updates local draft states.
         /// </summary>
         public void HandleManifest(ScriptManifestPacket pkt)
@@ -558,8 +595,9 @@ namespace FlaxCollaborate.Sync
                     _items[pkt.RelativePath] = item;
                 }
 
+                bool alreadyMatchesLocal = string.Equals(item.LocalSha256, pkt.NewSha256, StringComparison.OrdinalIgnoreCase);
                 bool isCleanLocally = string.Equals(item.LocalSha256, item.BaselineSha256, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(item.LocalSha256, pkt.NewSha256, StringComparison.OrdinalIgnoreCase)
+                    || alreadyMatchesLocal
                     || (string.IsNullOrEmpty(item.LocalSha256) && string.IsNullOrEmpty(item.BaselineSha256));
 
                 item.HostSha256 = pkt.NewSha256 ?? string.Empty;
@@ -568,7 +606,7 @@ namespace FlaxCollaborate.Sync
 
                 if (isCleanLocally)
                 {
-                    shouldWriteToDisk = true;
+                    shouldWriteToDisk = !alreadyMatchesLocal;
                     item.BaselineSha256 = item.HostSha256;
                     item.LocalSha256 = item.HostSha256;
                     item.BaselineContentUtf8 = pkt.IsDeleted ? null : pkt.ContentUtf8;

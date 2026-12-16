@@ -1,0 +1,10 @@
+{
+  "BindAddress": "0.0.0.0",
+  "Port": 25874,
+  "Password": "",
+  "DataDir": "./data",
+  "CheckpointIntervalSeconds": 60,
+  "CheckpointDeltaThreshold": 50,
+  "HeartbeatIntervalMs": 5000,
+  "HeartbeatTimeoutMs": 15000
+}

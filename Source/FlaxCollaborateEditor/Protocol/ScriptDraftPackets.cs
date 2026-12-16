@@ -68,6 +68,44 @@ namespace FlaxCollaborate.Protocol
         }
     }
 
+    public sealed class ScriptManifestUploadPacket : Packet
+    {
+        public override PacketId Id => PacketId.ScriptManifestUpload;
+
+        public List<ScriptFileContentDto> Files { get; set; } = new List<ScriptFileContentDto>();
+        public bool ResetScripts { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            if (Files == null)
+            {
+                bw.Write(0);
+            }
+            else
+            {
+                bw.Write(Files.Count);
+                for (int i = 0; i < Files.Count; i++)
+                {
+                    Files[i].Write(bw);
+                }
+            }
+            bw.Write(ResetScripts);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            int count = br.ReadInt32();
+            Files = new List<ScriptFileContentDto>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var entry = new ScriptFileContentDto();
+                entry.Read(br);
+                Files.Add(entry);
+            }
+            ResetScripts = br.ReadBoolean();
+        }
+    }
+
     public sealed class ScriptDraftStatusPacket : Packet
     {
         public override PacketId Id => PacketId.ScriptDraftStatus;

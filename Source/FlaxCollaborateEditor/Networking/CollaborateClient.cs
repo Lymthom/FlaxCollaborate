@@ -36,6 +36,8 @@ namespace FlaxCollaborate.Networking
 
         public bool IsRunning { get { lock (_stateLock) return _isRunning; } }
         public bool IsHost => false;
+        public bool IsDedicatedServer { get; private set; }
+        public bool ServerHasState { get; private set; }
         public CollaboratorInfo LocalUser { get; private set; }
         public SessionConfig Config { get; private set; }
         public int LocalPingMs => Volatile.Read(ref _localPingMs);
@@ -101,6 +103,8 @@ namespace FlaxCollaborate.Networking
                     lock (_stateLock)
                     {
                         Config = config;
+                        IsDedicatedServer = resp.IsDedicatedServer;
+                        ServerHasState = resp.ServerHasState;
                         _tcp = tcp;
                         _stream = stream;
                         _users.Clear();
@@ -254,6 +258,30 @@ namespace FlaxCollaborate.Networking
             {
                 ActorIds = actorIds,
                 Acquire = acquire
+            });
+        }
+
+        public void UploadSceneSnapshot(List<SceneEntryDto> scenes, bool resetRoom)
+        {
+            if (!IsRunning)
+                return;
+
+            SendPacket(new SceneSnapshotUploadPacket
+            {
+                Scenes = scenes ?? new List<SceneEntryDto>(),
+                ResetRoom = resetRoom
+            });
+        }
+
+        public void UploadScriptManifest(List<ScriptFileContentDto> files, bool resetScripts)
+        {
+            if (!IsRunning)
+                return;
+
+            SendPacket(new ScriptManifestUploadPacket
+            {
+                Files = files ?? new List<ScriptFileContentDto>(),
+                ResetScripts = resetScripts
             });
         }
 

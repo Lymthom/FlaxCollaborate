@@ -31,7 +31,16 @@ A real-time, **Roblox Studio Team Create**–style collaborative editing plugin 
 ### Option A: Open Standalone (Testing / Demo)
 Open `FlaxCollaborate.flaxproj` directly in Flax Editor 1.13.2. Two local Flax Editor instances on the same machine can connect via `127.0.0.1:25874` (Host in one, Join in the other).
 
-### Option B: Use as a Plugin in Your Own Project
+### Option B: Headless Linux Dedicated Server (Recommended for Teams)
+Run the standalone `.NET 10` server ([Server/FlaxCollaborate.Server](file:///c:/Users/Ole/Documents/repo/FlaxCollaborate/Server/FlaxCollaborate.Server/README.md)) on your Linux server (via `dotnet`, self-contained `linux-x64` binary, `systemd`, or `Docker`).
+
+**How syncing & manual Git pushes work together:**
+1. **First editor connects:** Seeds the empty server room with your current scene(s) and `Source/**/*.cs` files.
+2. **Live edits:** Scene edits and `.cs` script commits are synced across all connected editors and persisted on the server (`snapshot/` + `journal.bin` + `scripts/`).
+3. **Saving for Git:** Click **Save Local (Git)** in the **Session** tab (or `Ctrl+S` in Flax Editor) to write the synced `.scene` files to your local disk (committed `.cs` scripts are already written to `Source/`), then run `git commit && git push` as usual.
+4. **Resetting from Git:** Click **Reset Server** in the **Session** tab to replace the server's stored state with your local Git checkout.
+
+### Option C: Use as a Plugin in Your Own Project
 1. Copy or submodule this repository into `<YourProject>/Plugins/FlaxCollaborate/`.
 2. Add a reference to `<YourProject>/<YourProject>.flaxproj`:
    ```json

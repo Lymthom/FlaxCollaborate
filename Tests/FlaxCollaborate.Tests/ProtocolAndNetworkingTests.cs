@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
 using FlaxCollaborate.Protocol;
+using FlaxCollaborate.Server;
 
 namespace FlaxCollaborate.Tests
 {
@@ -26,6 +27,10 @@ namespace FlaxCollaborate.Tests
             await RunTestAsync("Session_HostKick_NotifiesAndDisconnects", TestHostKickAsync);
             await RunTestAsync("Session_HeartbeatTimeout_DisconnectsStaleClient", TestHeartbeatTimeoutAsync);
             await RunTestAsync("Session_ScriptDraftManifest_And_CommitPackets", TestScriptDraftPacketsAsync);
+            await RunTestAsync("DedicatedServer_InitialSeed_DeltaJournal_And_LateJoinCatchup", DedicatedServer_InitialSeed_DeltaJournal_And_LateJoinCatchupAsync);
+            await RunTestAsync("DedicatedServer_DiskPersistence_AcrossRestart", DedicatedServer_DiskPersistence_AcrossRestartAsync);
+            await RunTestAsync("DedicatedServer_ResetRoom_ClearsJournalAndBroadcasts", DedicatedServer_ResetRoom_ClearsJournalAndBroadcastsAsync);
+            await RunTestAsync("DedicatedServer_ScriptCommit_Conflict_And_Pull", DedicatedServer_ScriptCommit_Conflict_And_PullAsync);
 
             Console.WriteLine();
             Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -72,7 +77,7 @@ namespace FlaxCollaborate.Tests
             var packets = new Packet[]
             {
                 new HandshakeRequestPacket { SenderId = 1, ProtocolVersion = ProtocolConstants.ProtocolVersion, Username = "Alice", Password = "pw", Color = new NetColor(1, 0, 0, 1), Position = new NetVec3(1, 2, 3), Orientation = new NetQuat(0, 0, 0, 1) },
-                new HandshakeResponsePacket { SenderId = 1, Accepted = true, RejectReason = "", AssignedUserId = 2, HostName = "Host", ProtocolVersion = ProtocolConstants.ProtocolVersion },
+                new HandshakeResponsePacket { SenderId = 1, Accepted = true, RejectReason = "", AssignedUserId = 2, HostName = "Host", ProtocolVersion = ProtocolConstants.ProtocolVersion, IsDedicatedServer = true, ServerHasState = true },
                 new HeartbeatPingPacket { SenderId = 1, TimestampUtcTicks = 123456789L },
                 new HeartbeatPongPacket { SenderId = 2, TimestampUtcTicks = 123456789L },
                 new UserJoinedPacket { SenderId = 1, User = new UserInfoDto { Id = 2, Name = "Bob", Color = new NetColor(0, 1, 0, 1), IsHost = false, Status = UserActivityStatus.Editing, Position = new NetVec3(4, 5, 6), Orientation = new NetQuat(0, 0, 0, 1), Selection = new[] { guid1 }, EditingScripts = new[] { "Game/A.cs" } } },
@@ -103,13 +108,16 @@ namespace FlaxCollaborate.Tests
                 new ScriptRemovedPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2 },
                 new ScriptPropertiesPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2, Enabled = false, OrderInParent = 1, ScriptJson = "{\"Speed\":5}" },
                 new ActorPrefabLinkPacket { SenderId = 2, ActorIds = new[] { guid1 }, PrefabIds = new[] { guid2 }, PrefabObjectIds = new[] { guid1 }, IsLinked = true },
+                new ServerSeedRequestPacket { SenderId = 1, IsInitialSeed = true, Reason = "Empty room" },
+                new SceneSnapshotUploadPacket { SenderId = 2, ResetRoom = true, Scenes = new List<SceneEntryDto> { new SceneEntryDto { SceneId = guid1, Name = "Scene 0", Path = "Content/Scene 0.scene", SceneBytes = new byte[] { 1, 2, 3, 4 } } } },
                 new ScriptManifestPacket { SenderId = 1, Files = new List<ScriptFileEntryDto> { new ScriptFileEntryDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ByteLength = 10, LastAuthor = "Host", ActiveEditors = new[] { "Bob" } } } },
                 new ScriptDraftStatusPacket { SenderId = 2, UserId = 2, Username = "Bob", RelativePath = "Game/A.cs", IsEditing = true },
                 new ScriptCommitRequestPacket { SenderId = 2, RelativePath = "Game/A.cs", BaseSha256 = "abc", ContentUtf8 = "class A {}", IsDeleted = false, ForceOverwrite = false },
                 new ScriptCommittedPacket { SenderId = 1, RelativePath = "Game/A.cs", NewSha256 = "def", NewRevision = 2, ContentUtf8 = "class A {}", IsDeleted = false, AuthorName = "Bob" },
                 new ScriptCommitConflictPacket { SenderId = 1, RelativePath = "Game/A.cs", HostSha256 = "xyz", HostRevision = 3, HostContentUtf8 = "class A { int x; }", LastAuthor = "Host" },
                 new ScriptPullRequestPacket { SenderId = 2, RelativePaths = new[] { "Game/A.cs" } },
-                new ScriptPullResponsePacket { SenderId = 1, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "xyz", Revision = 3, ContentUtf8 = "class A { int x; }", IsDeleted = false, LastAuthor = "Host" } } }
+                new ScriptPullResponsePacket { SenderId = 1, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "xyz", Revision = 3, ContentUtf8 = "class A { int x; }", IsDeleted = false, LastAuthor = "Host" } } },
+                new ScriptManifestUploadPacket { SenderId = 2, ResetScripts = false, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ContentUtf8 = "class A {}", IsDeleted = false, LastAuthor = "Alice" } } }
             };
 
             Assert(packets.Length == Enum.GetValues<PacketId>().Length, "Test should cover every PacketId enum value.");
@@ -120,6 +128,8 @@ namespace FlaxCollaborate.Tests
                 using var oneByteStream = new TrickleStream(frame, maxReadBytes: 1);
                 var decoded = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
                 Assert(decoded != null && decoded.Id == p.Id && decoded.SenderId == p.SenderId, $"Roundtrip failed for {p.Id}");
+                if (decoded is HandshakeResponsePacket hr)
+                    Assert(hr.IsDedicatedServer && hr.ServerHasState, "HandshakeResponsePacket IsDedicatedServer/ServerHasState roundtrip failed");
 
                 var eof = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
                 Assert(eof == null, "Expected null on clean EOF");
@@ -374,6 +384,444 @@ namespace FlaxCollaborate.Tests
             {
                 c1.Stop();
                 server.Stop();
+            }
+        }
+
+        private static string CreateTempDataDir()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "FlaxCollabTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static void DeleteTempDataDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return;
+
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+
+        private static async Task DedicatedServer_InitialSeed_DeltaJournal_And_LateJoinCatchupAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                ServerSeedRequestPacket seedReq = null;
+                ScriptManifestPacket c1Manifest = null;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                    else if (p is ScriptManifestPacket sm)
+                        c1Manifest = sm;
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                Assert(c1.IsDedicatedServer, "Expected IsDedicatedServer=true");
+                Assert(!c1.ServerHasState, "Expected ServerHasState=false on empty dedicated server");
+
+                await WaitUntilAsync(() => seedReq != null && seedReq.IsInitialSeed, description: "c1 initial ServerSeedRequestPacket");
+
+                var sceneId = Guid.NewGuid();
+                var actorId = Guid.NewGuid();
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId, Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1, 2, 3, 4 } }
+                    }
+                });
+                c1.SendPacket(new ScriptManifestUploadPacket
+                {
+                    ResetScripts = true,
+                    Files = new List<ScriptFileContentDto>
+                    {
+                        new ScriptFileContentDto { RelativePath = "Game/A.cs", ContentUtf8 = "class A {}", Revision = 1, LastAuthor = "Alice" }
+                    }
+                });
+
+                await WaitUntilAsync(() => c1Manifest != null && c1Manifest.Files.Count == 1, description: "c1 manifest broadcast after seed");
+
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = actorId, Name = "RenamedActor" });
+
+                string journalPath = Path.Combine(dataDir, "journal.bin");
+                await WaitUntilAsync(() => File.Exists(journalPath) && new FileInfo(journalPath).Length > 0, description: "journal.bin written");
+
+                var c2PacketOrder = new List<PacketId>();
+                SceneSnapshotPacket c2Snapshot = null;
+                ActorNameChangedPacket c2NameDelta = null;
+                ScriptManifestPacket c2Manifest = null;
+                c2.PacketReceived += (p, _) =>
+                {
+                    lock (c2PacketOrder)
+                        c2PacketOrder.Add(p.Id);
+
+                    if (p is SceneSnapshotPacket snap)
+                        c2Snapshot = snap;
+                    else if (p is ActorNameChangedPacket nameChanged)
+                        c2NameDelta = nameChanged;
+                    else if (p is ScriptManifestPacket sm)
+                        c2Manifest = sm;
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                Assert(c2.IsDedicatedServer && c2.ServerHasState, "Expected dedicated server with state for c2");
+
+                await WaitUntilAsync(() => c2Snapshot != null && c2NameDelta != null && c2Manifest != null, description: "c2 late-join catchup");
+
+                Assert(c2Snapshot.Scenes.Count == 1 && c2Snapshot.Scenes[0].SceneId == sceneId, "c2 snapshot mismatch");
+                Assert(c2NameDelta.ActorId == actorId && c2NameDelta.Name == "RenamedActor", "c2 delta mismatch");
+                Assert(c2Manifest.Files.Count == 1 && c2Manifest.Files[0].RelativePath == "Game/A.cs", "c2 script manifest mismatch");
+
+                lock (c2PacketOrder)
+                {
+                    int snapIdx = c2PacketOrder.IndexOf(PacketId.SceneSnapshot);
+                    int deltaIdx = c2PacketOrder.IndexOf(PacketId.ActorNameChanged);
+                    Assert(snapIdx >= 0 && deltaIdx > snapIdx, "ActorNameChanged delta should arrive after SceneSnapshot");
+                }
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_DiskPersistence_AcrossRestartAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server1 = new DedicatedRoomServer(_ => { });
+            var server2 = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started1, errStart1) = await server1.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started1, $"Server 1 start failed: {errStart1}");
+
+                ServerSeedRequestPacket seedReq = null;
+                ScriptManifestPacket c1Manifest = null;
+                ScriptCommittedPacket c1Committed = null;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                    else if (p is ScriptManifestPacket sm)
+                        c1Manifest = sm;
+                    else if (p is ScriptCommittedPacket sc)
+                        c1Committed = sc;
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => seedReq != null && seedReq.IsInitialSeed, description: "c1 seed request");
+
+                var sceneId = Guid.NewGuid();
+                var actorId = Guid.NewGuid();
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId, Name = "Persisted", Path = "Content/Persisted.scene", SceneBytes = new byte[] { 5, 6, 7 } }
+                    }
+                });
+                c1.SendPacket(new ScriptManifestUploadPacket
+                {
+                    ResetScripts = true,
+                    Files = new List<ScriptFileContentDto>
+                    {
+                        new ScriptFileContentDto { RelativePath = "Game/A.cs", ContentUtf8 = "class A { int v = 1; }", Revision = 1, LastAuthor = "Alice" }
+                    }
+                });
+
+                await WaitUntilAsync(() => c1Manifest != null && c1Manifest.Files.Count == 1, description: "c1 initial manifest");
+                string rev1Sha = c1Manifest.Files[0].Sha256;
+
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = actorId, Name = "PersistedActor" });
+                c1.SendPacket(new ScriptCommitRequestPacket
+                {
+                    RelativePath = "Game/A.cs",
+                    BaseSha256 = rev1Sha,
+                    ContentUtf8 = "class A { int v = 2; }"
+                });
+
+                string journalPath = Path.Combine(dataDir, "journal.bin");
+                await WaitUntilAsync(() => c1Committed != null && c1Committed.NewRevision == 2 && File.Exists(journalPath) && new FileInfo(journalPath).Length > 0, description: "commit and journal persisted");
+
+                c1.Stop();
+                server1.Stop();
+
+                // Restart a fresh DedicatedRoomServer on the same dataDir
+                var (started2, errStart2) = await server2.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started2, $"Server 2 start failed: {errStart2}");
+
+                bool c2SeedRequested = false;
+                SceneSnapshotPacket c2Snapshot = null;
+                ActorNameChangedPacket c2Delta = null;
+                ScriptManifestPacket c2Manifest = null;
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket)
+                        c2SeedRequested = true;
+                    else if (p is SceneSnapshotPacket snap)
+                        c2Snapshot = snap;
+                    else if (p is ActorNameChangedPacket delta)
+                        c2Delta = delta;
+                    else if (p is ScriptManifestPacket sm)
+                        c2Manifest = sm;
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server2.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                Assert(c2.IsDedicatedServer && c2.ServerHasState, "Expected ServerHasState=true after restart");
+
+                await WaitUntilAsync(() => c2Snapshot != null && c2Delta != null && c2Manifest != null, description: "c2 catchup from persisted disk state");
+                Assert(!c2SeedRequested, "Server should NOT request seeding after restart when disk state exists");
+                Assert(c2Snapshot.Scenes.Count == 1 && c2Snapshot.Scenes[0].SceneId == sceneId, "Persisted snapshot mismatch");
+                Assert(c2Delta.ActorId == actorId && c2Delta.Name == "PersistedActor", "Persisted journal delta mismatch");
+                Assert(c2Manifest.Files.Count == 1 && c2Manifest.Files[0].RelativePath == "Game/A.cs" && c2Manifest.Files[0].Revision == 2, "Persisted script revision mismatch");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server1.Stop();
+                server2.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_ResetRoom_ClearsJournalAndBroadcastsAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                ServerSeedRequestPacket seedReq = null;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => seedReq != null, description: "c1 seed request");
+
+                var sceneId1 = Guid.NewGuid();
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId1, Name = "Initial", Path = "Content/Initial.scene", SceneBytes = new byte[] { 1, 2 } }
+                    }
+                });
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = Guid.NewGuid(), Name = "BeforeReset" });
+
+                string journalPath = Path.Combine(dataDir, "journal.bin");
+                await WaitUntilAsync(() => File.Exists(journalPath) && new FileInfo(journalPath).Length > 0, description: "journal populated before reset");
+
+                var c2Snapshots = new List<SceneSnapshotPacket>();
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                    {
+                        lock (c2Snapshots)
+                            c2Snapshots.Add(snap);
+                    }
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                await WaitUntilAsync(() => { lock (c2Snapshots) return c2Snapshots.Count >= 1; }, description: "c2 initial snapshot");
+
+                var sceneId2 = Guid.NewGuid();
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = true,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId2, Name = "ResetScene", Path = "Content/Reset.scene", SceneBytes = new byte[] { 9, 8, 7 } }
+                    }
+                });
+
+                await WaitUntilAsync(() => { lock (c2Snapshots) return c2Snapshots.Count >= 2; }, description: "c2 resync snapshot after ResetRoom");
+                SceneSnapshotPacket resetSnap;
+                lock (c2Snapshots)
+                    resetSnap = c2Snapshots[1];
+
+                Assert(resetSnap.IsResync, "ResetRoom broadcast should have IsResync=true");
+                Assert(resetSnap.Scenes.Count == 1 && resetSnap.Scenes[0].SceneId == sceneId2, "ResetRoom snapshot scene mismatch");
+
+                var verifyStore = new RoomStateStore(dataDir);
+                verifyStore.LoadFromDisk();
+                Assert(verifyStore.JournalCount == 0, $"Expected RoomStateStore journal to be cleared, found {verifyStore.JournalCount}");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_ScriptCommit_Conflict_And_PullAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                ServerSeedRequestPacket seedReq = null;
+                ScriptManifestPacket c1Manifest = null;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                    else if (p is ScriptManifestPacket sm)
+                        c1Manifest = sm;
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => seedReq != null, description: "c1 seed request");
+
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = Guid.NewGuid(), Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1 } }
+                    }
+                });
+                c1.SendPacket(new ScriptManifestUploadPacket
+                {
+                    ResetScripts = true,
+                    Files = new List<ScriptFileContentDto>
+                    {
+                        new ScriptFileContentDto { RelativePath = "Game/A.cs", ContentUtf8 = "class A { int v = 1; }", Revision = 1, LastAuthor = "Alice" }
+                    }
+                });
+
+                await WaitUntilAsync(() => c1Manifest != null && c1Manifest.Files.Count == 1, description: "c1 manifest received");
+                string rev1Sha = c1Manifest.Files[0].Sha256;
+
+                ScriptManifestPacket c2Manifest = null;
+                ScriptCommittedPacket c2Committed = null;
+                ScriptCommitConflictPacket c2Conflict = null;
+                ScriptPullResponsePacket c2PullResp = null;
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is ScriptManifestPacket sm)
+                        c2Manifest = sm;
+                    else if (p is ScriptCommittedPacket sc)
+                        c2Committed = sc;
+                    else if (p is ScriptCommitConflictPacket conflict)
+                        c2Conflict = conflict;
+                    else if (p is ScriptPullResponsePacket pull)
+                        c2PullResp = pull;
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                await WaitUntilAsync(() => c2Manifest != null, description: "c2 initial manifest received");
+
+                // Client 1 commits rev 2
+                const string rev2Content = "class A { int v = 2; }";
+                c1.SendPacket(new ScriptCommitRequestPacket
+                {
+                    RelativePath = "Game/A.cs",
+                    BaseSha256 = rev1Sha,
+                    ContentUtf8 = rev2Content
+                });
+
+                await WaitUntilAsync(() => c2Committed != null && c2Committed.NewRevision == 2, description: "c2 received rev 2 commit broadcast");
+
+                // Client 2 attempts commit with stale rev 1 BaseSha256
+                c2.SendPacket(new ScriptCommitRequestPacket
+                {
+                    RelativePath = "Game/A.cs",
+                    BaseSha256 = rev1Sha,
+                    ContentUtf8 = "class A { int v = 999; }"
+                });
+
+                await WaitUntilAsync(() => c2Conflict != null, description: "c2 received ScriptCommitConflictPacket");
+                Assert(c2Conflict.RelativePath == "Game/A.cs" && c2Conflict.HostRevision == 2, "Conflict metadata mismatch");
+
+                // Client 2 pulls Game/A.cs
+                c2.SendPacket(new ScriptPullRequestPacket { RelativePaths = new[] { "Game/A.cs" } });
+                await WaitUntilAsync(() => c2PullResp != null, description: "c2 received ScriptPullResponsePacket");
+
+                Assert(c2PullResp.Files.Count == 1, "Expected 1 pulled script file");
+                Assert(c2PullResp.Files[0].RelativePath == "Game/A.cs", "Pulled path mismatch");
+                Assert(c2PullResp.Files[0].Revision == 2, "Pulled revision mismatch");
+                Assert(c2PullResp.Files[0].ContentUtf8 == rev2Content, "Pulled content mismatch");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
             }
         }
 

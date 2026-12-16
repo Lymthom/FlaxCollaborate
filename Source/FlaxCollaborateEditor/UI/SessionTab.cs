@@ -30,6 +30,7 @@ namespace FlaxCollaborate.UI
         private readonly Label _summaryLabel;
         private readonly Button _resyncButton;
         private readonly Button _saveButton;
+        private readonly Button _resetServerButton;
         private readonly Button _disconnectButton;
 
         private bool _isConnecting;
@@ -200,6 +201,17 @@ namespace FlaxCollaborate.UI
             };
             _saveButton.Clicked += () => _host.RequestSave();
 
+            _resetServerButton = new Button
+            {
+                Text = "Reset Server",
+                Width = 105,
+                Height = 26,
+                TooltipText = "Replace the dedicated server's stored scenes and scripts with your current local editor state",
+                Visible = false,
+                Parent = activeActions
+            };
+            _resetServerButton.Clicked += () => _host.ResetDedicatedServerFromLocal();
+
             _disconnectButton = new Button
             {
                 Text = "Disconnect",
@@ -236,11 +248,27 @@ namespace FlaxCollaborate.UI
             var port = config?.Port ?? _portBox.Value;
             var userCount = session.GetUsersSnapshot().Count;
 
-            _summaryLabel.Text = _host.IsHosting
-                ? $"Hosting session on port {port} | {userCount} collaborator(s) online"
-                : $"Connected to {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
+            if (_host.IsHosting)
+            {
+                _summaryLabel.Text = $"Hosting session on port {port} | {userCount} collaborator(s) online";
+                _saveButton.Text = "Save All Scenes";
+                _saveButton.TooltipText = "Save all open scenes on the host";
+            }
+            else if (_host.IsConnectedToDedicatedServer)
+            {
+                _summaryLabel.Text = $"Connected to Dedicated Server {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
+                _saveButton.Text = "Save Local (Git)";
+                _saveButton.TooltipText = "Save synced scenes to your local disk so you can commit and push to Git";
+            }
+            else
+            {
+                _summaryLabel.Text = $"Connected to {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
+                _saveButton.Text = "Save All Scenes";
+                _saveButton.TooltipText = "Request the host to save all open scenes";
+            }
 
             _resyncButton.Visible = !_host.IsHosting;
+            _resetServerButton.Visible = _host.IsConnectedToDedicatedServer;
         }
 
         private SessionConfig BuildConfig()

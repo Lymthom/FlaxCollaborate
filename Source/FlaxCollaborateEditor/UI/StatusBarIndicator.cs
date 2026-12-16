@@ -60,13 +60,18 @@ namespace FlaxCollaborate.UI
             var port = config?.Port ?? 0;
             var ping = session.LocalPingMs;
 
-            _button.Text = _host.IsHosting
-                ? $"Team Create: Host ({count})"
-                : $"Team Create: {count} online";
+            if (_host.IsHosting)
+                _button.Text = $"Team Create: Host ({count})";
+            else if (_host.IsConnectedToDedicatedServer)
+                _button.Text = $"Team Create: Server ({count})";
+            else
+                _button.Text = $"Team Create: {count} online";
 
             _button.TooltipText = _host.IsHosting
                 ? $"Hosting on port {port} | {count} user(s) connected"
-                : $"Connected to {hostName}:{port} | {count} user(s) | Ping: {ping} ms";
+                : _host.IsConnectedToDedicatedServer
+                    ? $"Dedicated Server {hostName}:{port} | {count} user(s) | Ping: {ping} ms"
+                    : $"Connected to {hostName}:{port} | {count} user(s) | Ping: {ping} ms";
 
             _button.TextColor = new Color(0.45f, 0.9f, 0.5f, 1.0f);
         }

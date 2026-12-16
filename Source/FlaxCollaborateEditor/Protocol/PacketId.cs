@@ -41,6 +41,8 @@ namespace FlaxCollaborate.Protocol
         ScriptRemoved = 61,
         ScriptProperties = 62,
         ActorPrefabLink = 63,
+        ServerSeedRequest = 64,
+        SceneSnapshotUpload = 65,
 
         // Script Drafts
         ScriptManifest = 90,
@@ -49,6 +51,7 @@ namespace FlaxCollaborate.Protocol
         ScriptCommitted = 93,
         ScriptCommitConflict = 94,
         ScriptPullRequest = 95,
-        ScriptPullResponse = 96
+        ScriptPullResponse = 96,
+        ScriptManifestUpload = 97
     }
 }

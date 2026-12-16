@@ -61,6 +61,9 @@ namespace FlaxCollaborate
         /// <inheritdoc />
         public bool IsHosting => _session != null && _session.IsRunning && _session.IsHost;
 
+        /// <inheritdoc />
+        public bool IsConnectedToDedicatedServer => _session != null && _session.IsRunning && _session.IsDedicatedServer;
+
         /// <summary>Initializes plugin metadata.</summary>
         public CollaboratePlugin()
         {
@@ -280,16 +283,43 @@ namespace FlaxCollaborate
             if (_session == null || !_session.IsRunning)
                 return;
 
-            if (_session.IsHost)
+            if (_session.IsHost || _session.IsDedicatedServer)
             {
                 Editor.Instance.Scene.SaveScenes();
-                _session.LogActivity("Host saved all scenes");
-                _session.SendPacket(new SaveStatusPacket { Success = true, Message = "Host saved all scenes." });
+                string who = _session.LocalUser?.Name ?? "User";
+                _session.LogActivity($"{who} saved scenes locally (ready for Git)");
+                if (_session.IsHost)
+                    _session.SendPacket(new SaveStatusPacket { Success = true, Message = "Host saved all scenes." });
+                else
+                    Editor.Instance.UI.AddStatusMessage("Saved synced scenes locally (ready for Git).");
             }
             else if (_session is CollaborateClient client)
             {
                 client.RequestHostSave();
             }
+        }
+
+        /// <inheritdoc />
+        public void ResetDedicatedServerFromLocal()
+        {
+            if (_session is not CollaborateClient client || !client.IsRunning || !client.IsDedicatedServer)
+                return;
+
+            var res = MessageBox.Show(
+                "Replace the dedicated server's stored scenes and scripts with your current local editor state and push it to all connected teammates?",
+                "Reset Dedicated Server",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+
+            if (res != DialogResult.Yes)
+                return;
+
+            var scenes = SceneSnapshotManager.CaptureLoadedScenes();
+            var scripts = _drafts.BuildFullScriptFilesSnapshot();
+            client.UploadSceneSnapshot(scenes, resetRoom: true);
+            client.UploadScriptManifest(scripts, resetScripts: true);
+            client.LogActivity("reset the dedicated server state from local Git checkout");
+            Editor.Instance.UI.AddStatusMessage("Uploaded local scenes & scripts to reset Dedicated Server.");
         }
 
         private void OnUpdate()
@@ -358,6 +388,19 @@ namespace FlaxCollaborate
                     cfg.Port.ToString(),
                     cfg.Password ?? string.Empty,
                     c);
+            }
+
+            if (!saveReconnectState && _session is CollaborateClient client && client.IsRunning && client.IsDedicatedServer)
+            {
+                try
+                {
+                    var scenes = SceneSnapshotManager.CaptureLoadedScenes();
+                    client.UploadSceneSnapshot(scenes, resetRoom: false);
+                }
+                catch
+                {
+                    // Best-effort checkpoint on disconnect.
+                }
             }
 
             _cameraFollow?.StopFollowing();
@@ -439,6 +482,22 @@ namespace FlaxCollaborate
 
                 case SaveStatusPacket saveStatus:
                     Editor.Instance.UI.AddStatusMessage(saveStatus.Message);
+                    break;
+
+                case ServerSeedRequestPacket seedReq:
+                    if (_session is CollaborateClient seedClient && seedClient.IsRunning)
+                    {
+                        var scenes = SceneSnapshotManager.CaptureLoadedScenes();
+                        seedClient.UploadSceneSnapshot(scenes, resetRoom: false);
+                        if (seedReq.IsInitialSeed && _drafts != null)
+                        {
+                            var scripts = _drafts.BuildFullScriptFilesSnapshot();
+                            seedClient.UploadScriptManifest(scripts, resetScripts: true);
+                        }
+                        Editor.Instance.UI.AddStatusMessage(seedReq.IsInitialSeed
+                            ? "Seeded empty Dedicated Server with local scenes & scripts."
+                            : "Uploaded checkpoint snapshot to Dedicated Server.");
+                    }
                     break;
 
                 default:

@@ -45,6 +45,8 @@ namespace FlaxCollaborate.Protocol
         public int AssignedUserId { get; set; }
         public string HostName { get; set; }
         public int ProtocolVersion { get; set; }
+        public bool IsDedicatedServer { get; set; }
+        public bool ServerHasState { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -53,6 +55,8 @@ namespace FlaxCollaborate.Protocol
             bw.Write(AssignedUserId);
             bw.WriteNullableString(HostName);
             bw.Write(ProtocolVersion);
+            bw.Write(IsDedicatedServer);
+            bw.Write(ServerHasState);
         }
 
         public override void Read(BinaryReader br)
@@ -62,6 +66,8 @@ namespace FlaxCollaborate.Protocol
             AssignedUserId = br.ReadInt32();
             HostName = br.ReadNullableString();
             ProtocolVersion = br.ReadInt32();
+            IsDedicatedServer = br.ReadBoolean();
+            ServerHasState = br.ReadBoolean();
         }
     }
 
