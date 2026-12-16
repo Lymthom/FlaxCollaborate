@@ -1,0 +1,13 @@
+.git
+.vs
+Binaries
+Cache
+Content
+Logs
+Tests
+**/bin
+**/obj
+*.csproj
+!Server/**/*.csproj
+*.sln
+*.user

@@ -8,6 +8,8 @@ Screenshots/
 
 # Ignore Visual Studio project files (generated locally)
 *.csproj
+!Server/**/*.csproj
+!Tests/**/*.csproj
 *.sln
 
 # Ignore thumbnails created by Windows
@@ -44,5 +46,7 @@ _ReSharper*/
 # Ignore Nuget packages folder
 packages/
 
+Server/**/bin/
+Server/**/obj/
 Tests/**/bin/
 Tests/**/obj/
