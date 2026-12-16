@@ -72,17 +72,20 @@ namespace FlaxCollaborate.Protocol
 
         public bool IsInitialSeed { get; set; }
         public string Reason { get; set; }
+        public long TargetSequence { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
             bw.Write(IsInitialSeed);
             bw.WriteNullableString(Reason);
+            bw.Write(TargetSequence);
         }
 
         public override void Read(BinaryReader br)
         {
             IsInitialSeed = br.ReadBoolean();
             Reason = br.ReadNullableString();
+            TargetSequence = br.ReadInt64();
         }
     }
 
@@ -92,6 +95,7 @@ namespace FlaxCollaborate.Protocol
 
         public List<SceneEntryDto> Scenes { get; set; } = new List<SceneEntryDto>();
         public bool ResetRoom { get; set; }
+        public long BaseSequence { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -108,6 +112,7 @@ namespace FlaxCollaborate.Protocol
                 }
             }
             bw.Write(ResetRoom);
+            bw.Write(BaseSequence);
         }
 
         public override void Read(BinaryReader br)
@@ -121,6 +126,7 @@ namespace FlaxCollaborate.Protocol
                 Scenes.Add(entry);
             }
             ResetRoom = br.ReadBoolean();
+            BaseSequence = br.ReadInt64();
         }
     }
 
@@ -331,6 +337,7 @@ namespace FlaxCollaborate.Protocol
         public string Name { get; set; }
         public bool IsActive { get; set; }
         public NetTransform LocalTransform { get; set; }
+        public bool IsPartialPatch { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -339,6 +346,7 @@ namespace FlaxCollaborate.Protocol
             bw.WriteNullableString(Name);
             bw.Write(IsActive);
             bw.Write(LocalTransform);
+            bw.Write(IsPartialPatch);
         }
 
         public override void Read(BinaryReader br)
@@ -348,6 +356,7 @@ namespace FlaxCollaborate.Protocol
             Name = br.ReadNullableString();
             IsActive = br.ReadBoolean();
             LocalTransform = br.ReadNetTransform();
+            IsPartialPatch = br.ReadBoolean();
         }
     }
 
@@ -418,6 +427,7 @@ namespace FlaxCollaborate.Protocol
         public bool Enabled { get; set; }
         public int OrderInParent { get; set; }
         public string ScriptJson { get; set; }
+        public bool IsPartialPatch { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -426,6 +436,7 @@ namespace FlaxCollaborate.Protocol
             bw.Write(Enabled);
             bw.Write(OrderInParent);
             bw.WriteNullableString(ScriptJson);
+            bw.Write(IsPartialPatch);
         }
 
         public override void Read(BinaryReader br)
@@ -435,6 +446,7 @@ namespace FlaxCollaborate.Protocol
             Enabled = br.ReadBoolean();
             OrderInParent = br.ReadInt32();
             ScriptJson = br.ReadNullableString();
+            IsPartialPatch = br.ReadBoolean();
         }
     }
 
@@ -461,6 +473,91 @@ namespace FlaxCollaborate.Protocol
             PrefabIds = br.ReadGuidArray();
             PrefabObjectIds = br.ReadGuidArray();
             IsLinked = br.ReadBoolean();
+        }
+    }
+
+    public sealed class SceneChecksumPacket : Packet
+    {
+        public override PacketId Id => PacketId.SceneChecksum;
+
+        public string ChecksumSha256 { get; set; }
+        public int SceneCount { get; set; }
+        public int ActorCount { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.Write(Sequence);
+            bw.WriteNullableString(ChecksumSha256);
+            bw.Write(SceneCount);
+            bw.Write(ActorCount);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            Sequence = br.ReadInt64();
+            ChecksumSha256 = br.ReadNullableString();
+            SceneCount = br.ReadInt32();
+            ActorCount = br.ReadInt32();
+        }
+    }
+
+    public sealed class SyncHealthPacket : Packet
+    {
+        public override PacketId Id => PacketId.SyncHealth;
+
+        public bool InSync { get; set; }
+        public string Summary { get; set; }
+        public long ExpectedSequence { get; set; }
+        public string ExpectedChecksum { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.Write(InSync);
+            bw.WriteNullableString(Summary);
+            bw.Write(ExpectedSequence);
+            bw.WriteNullableString(ExpectedChecksum);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            InSync = br.ReadBoolean();
+            Summary = br.ReadNullableString();
+            ExpectedSequence = br.ReadInt64();
+            ExpectedChecksum = br.ReadNullableString();
+        }
+    }
+
+    public sealed class SceneLifecyclePacket : Packet
+    {
+        public override PacketId Id => PacketId.SceneLifecycle;
+
+        public bool IsOpened { get; set; }
+        public Guid SceneId { get; set; }
+        public SceneEntryDto Scene { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.Write(IsOpened);
+            bw.Write(SceneId);
+            bw.Write(Scene != null);
+            if (Scene != null)
+                Scene.Write(bw);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            IsOpened = br.ReadBoolean();
+            SceneId = br.ReadGuid();
+            bool hasScene = br.ReadBoolean();
+            if (hasScene)
+            {
+                Scene = new SceneEntryDto();
+                Scene.Read(br);
+            }
+            else
+            {
+                Scene = null;
+            }
         }
     }
 }

@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
@@ -31,17 +33,22 @@ namespace FlaxCollaborate.Tests
             await RunTestAsync("DedicatedServer_DiskPersistence_AcrossRestart", DedicatedServer_DiskPersistence_AcrossRestartAsync);
             await RunTestAsync("DedicatedServer_ResetRoom_ClearsJournalAndBroadcasts", DedicatedServer_ResetRoom_ClearsJournalAndBroadcastsAsync);
             await RunTestAsync("DedicatedServer_ScriptCommit_Conflict_And_Pull", DedicatedServer_ScriptCommit_Conflict_And_PullAsync);
+            await RunTestAsync("DedicatedServer_DuplicateUsernameReject_DeliversReasonCleanly", DedicatedServer_DuplicateUsernameReject_DeliversReasonCleanlyAsync);
+            await RunTestAsync("DedicatedServer_JoinDuringLiveEdits_NoLostOrDuplicatePackets", DedicatedServer_JoinDuringLiveEdits_NoLostOrDuplicatePacketsAsync);
+            await RunTestAsync("DedicatedServer_CheckpointCompaction_PreservesInFlightDeltas", DedicatedServer_CheckpointCompaction_PreservesInFlightDeltasAsync);
+            await RunTestAsync("DedicatedServer_DriftDetection_DetectsMismatchAndRecovery", DedicatedServer_DriftDetection_DetectsMismatchAndRecoveryAsync);
+            await RunTestAsync("DedicatedServer_MultiClientChaosConvergence", DedicatedServer_MultiClientChaosConvergenceAsync, timeoutSeconds: 30);
 
             Console.WriteLine();
             Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
             return _failed == 0 ? 0 : 1;
         }
 
-        private static async Task RunTestAsync(string name, Func<Task> body)
+        private static async Task RunTestAsync(string name, Func<Task> body, int timeoutSeconds = 15)
         {
             try
             {
-                await body().WaitAsync(TimeSpan.FromSeconds(15));
+                await body().WaitAsync(TimeSpan.FromSeconds(timeoutSeconds));
                 _passed++;
                 Console.WriteLine($"[PASS] {name}");
             }
@@ -117,19 +124,30 @@ namespace FlaxCollaborate.Tests
                 new ScriptCommitConflictPacket { SenderId = 1, RelativePath = "Game/A.cs", HostSha256 = "xyz", HostRevision = 3, HostContentUtf8 = "class A { int x; }", LastAuthor = "Host" },
                 new ScriptPullRequestPacket { SenderId = 2, RelativePaths = new[] { "Game/A.cs" } },
                 new ScriptPullResponsePacket { SenderId = 1, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "xyz", Revision = 3, ContentUtf8 = "class A { int x; }", IsDeleted = false, LastAuthor = "Host" } } },
-                new ScriptManifestUploadPacket { SenderId = 2, ResetScripts = false, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ContentUtf8 = "class A {}", IsDeleted = false, LastAuthor = "Alice" } } }
+                new ScriptManifestUploadPacket { SenderId = 2, ResetScripts = false, Files = new List<ScriptFileContentDto> { new ScriptFileContentDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ContentUtf8 = "class A {}", IsDeleted = false, LastAuthor = "Alice" } } },
+                new SceneChecksumPacket { SenderId = 2, Sequence = 1042L, ChecksumSha256 = "deadbeef", SceneCount = 2, ActorCount = 42 },
+                new SyncHealthPacket { SenderId = 1, InSync = true, Summary = "In Sync", ExpectedSequence = 1042L, ExpectedChecksum = "deadbeef" },
+                new SceneLifecyclePacket { SenderId = 2, IsOpened = true, SceneId = guid1, Scene = new SceneEntryDto { SceneId = guid1, Name = "Sub", Path = "Content/Sub.scene", SceneBytes = new byte[] { 7, 8, 9 } } }
             };
 
-            Assert(packets.Length == Enum.GetValues<PacketId>().Length, "Test should cover every PacketId enum value.");
+            Assert(packets.Length == Enum.GetValues<PacketId>().Length, $"Test should cover every PacketId enum value (expected {Enum.GetValues<PacketId>().Length}, got {packets.Length}).");
 
-            foreach (var p in packets)
+            for (int i = 0; i < packets.Length; i++)
             {
+                var p = packets[i];
+                p.Sequence = 1000L + i;
                 byte[] frame = PacketFraming.EncodeFrame(p);
                 using var oneByteStream = new TrickleStream(frame, maxReadBytes: 1);
                 var decoded = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
-                Assert(decoded != null && decoded.Id == p.Id && decoded.SenderId == p.SenderId, $"Roundtrip failed for {p.Id}");
+                Assert(decoded != null && decoded.Id == p.Id && decoded.SenderId == p.SenderId && decoded.Sequence == p.Sequence, $"Roundtrip failed for {p.Id} (seq {p.Sequence} -> {decoded?.Sequence})");
                 if (decoded is HandshakeResponsePacket hr)
                     Assert(hr.IsDedicatedServer && hr.ServerHasState, "HandshakeResponsePacket IsDedicatedServer/ServerHasState roundtrip failed");
+                else if (decoded is SceneChecksumPacket sc)
+                    Assert(sc.ChecksumSha256 == "deadbeef" && sc.SceneCount == 2 && sc.ActorCount == 42, "SceneChecksumPacket roundtrip failed");
+                else if (decoded is SyncHealthPacket sh)
+                    Assert(sh.InSync && sh.Summary == "In Sync" && sh.ExpectedSequence == 1042L, "SyncHealthPacket roundtrip failed");
+                else if (decoded is SceneLifecyclePacket sl)
+                    Assert(sl.IsOpened && sl.SceneId == guid1 && sl.Scene != null && sl.Scene.Name == "Sub", "SceneLifecyclePacket roundtrip failed");
 
                 var eof = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
                 Assert(eof == null, "Expected null on clean EOF");
@@ -822,6 +840,1046 @@ namespace FlaxCollaborate.Tests
                 c2.Stop();
                 server.Stop();
                 DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_DuplicateUsernameReject_DeliversReasonCleanlyAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig
+                {
+                    Username = "Alice",
+                    Host = "127.0.0.1",
+                    Port = server.BoundPort
+                });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig
+                {
+                    Username = "alice",
+                    Host = "127.0.0.1",
+                    Port = server.BoundPort
+                });
+                Assert(!ok2, "Duplicate username should be rejected");
+                Assert(!string.IsNullOrEmpty(err2) && err2.Contains("already connected", StringComparison.OrdinalIgnoreCase),
+                    $"Expected clean reject reason containing 'already connected', got: '{err2}'");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_JoinDuringLiveEdits_NoLostOrDuplicatePacketsAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+            var c3 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                ServerSeedRequestPacket seedReq = null;
+                var c1Names = new Dictionary<Guid, string>();
+                long c1MaxSeq = 0;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                    else if (p is ActorNameChangedPacket anc)
+                    {
+                        lock (c1Names)
+                        {
+                            c1Names[anc.ActorId] = anc.Name;
+                            if (anc.Sequence > c1MaxSeq) c1MaxSeq = anc.Sequence;
+                        }
+                    }
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => seedReq != null, description: "c1 seed request");
+
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = Guid.NewGuid(), Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1, 2, 3 } }
+                    }
+                });
+                await WaitUntilAsync(() => server.GetStatusSummary().Contains("Scenes=1"), description: "server persisted initial snapshot");
+
+                SceneSnapshotPacket c2Snap = null;
+                var c2Names = new Dictionary<Guid, string>();
+                long c2MaxSeq = 0;
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                        c2Snap = snap;
+                    else if (p is ActorNameChangedPacket anc)
+                    {
+                        lock (c2Names)
+                        {
+                            c2Names[anc.ActorId] = anc.Name;
+                            if (anc.Sequence > c2MaxSeq) c2MaxSeq = anc.Sequence;
+                        }
+                    }
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                await WaitUntilAsync(() => c2Snap != null, description: "c2 initial snapshot");
+
+                SceneSnapshotPacket c3Snap = null;
+                var c3Sequences = new List<long>();
+                var c3Names = new Dictionary<Guid, string>();
+                c3.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                        c3Snap = snap;
+                    else if (p is ActorNameChangedPacket anc)
+                    {
+                        lock (c3Sequences)
+                        {
+                            c3Sequences.Add(anc.Sequence);
+                            c3Names[anc.ActorId] = anc.Name;
+                        }
+                    }
+                };
+
+                Guid[] actors = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToArray();
+
+                // 2 clients rapidly send 60 total ActorNameChangedPacket edits (seq 2..61)
+                var storm1 = Task.Run(async () =>
+                {
+                    for (int i = 0; i < 30; i++)
+                    {
+                        Guid actorId = actors[i % 5];
+                        string name = $"C1_{i}";
+                        lock (c1Names)
+                            c1Names[actorId] = name;
+                        c1.SendPacket(new ActorNameChangedPacket { ActorId = actorId, Name = name });
+                        if (i % 5 == 0) await Task.Delay(2);
+                    }
+                });
+                var storm2 = Task.Run(async () =>
+                {
+                    for (int i = 0; i < 30; i++)
+                    {
+                        Guid actorId = actors[5 + (i % 5)];
+                        string name = $"C2_{i}";
+                        lock (c2Names)
+                            c2Names[actorId] = name;
+                        c2.SendPacket(new ActorNameChangedPacket { ActorId = actorId, Name = name });
+                        if (i % 5 == 0) await Task.Delay(2);
+                    }
+                });
+                var joinMidStorm = Task.Run(async () =>
+                {
+                    await Task.Delay(5);
+                    var (ok3, err3) = await c3.ConnectAsync(new SessionConfig { Username = "Charlie", Host = "127.0.0.1", Port = server.BoundPort });
+                    Assert(ok3, $"Client 3 connect failed: {err3}");
+                });
+
+                await Task.WhenAll(storm1, storm2, joinMidStorm);
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (c1Names) if (c1Names.Count < 10) return false;
+                    lock (c2Names) if (c2Names.Count < 10) return false;
+                    lock (c3Sequences) return c3Snap != null && c3Sequences.Count == 60;
+                }, timeoutMs: 8000, description: "all 3 clients receive all 60 edits");
+
+                Assert(c3Snap.Sequence == 1, $"Expected c3 snapshot sequence 1, got {c3Snap.Sequence}");
+                lock (c3Sequences)
+                {
+                    Assert(c3Sequences.Count == 60, $"Expected 60 delta packets on c3, got {c3Sequences.Count}");
+                    for (int i = 0; i < 60; i++)
+                    {
+                        long expected = 2 + i;
+                        Assert(c3Sequences[i] == expected, $"Gap/duplicate at index {i}: expected seq {expected}, got {c3Sequences[i]}");
+                    }
+                }
+
+                lock (c1Names) lock (c2Names) lock (c3Names)
+                {
+                    Assert(c3Names.Count == 10, $"Expected 10 actors, got {c3Names.Count}");
+                    foreach (var kvp in c1Names)
+                    {
+                        Assert(c2Names.TryGetValue(kvp.Key, out string n2) && n2 == kvp.Value, $"c2 mismatch for actor {kvp.Key}");
+                        Assert(c3Names.TryGetValue(kvp.Key, out string n3) && n3 == kvp.Value, $"c3 mismatch for actor {kvp.Key}");
+                    }
+                }
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                c3.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_CheckpointCompaction_PreservesInFlightDeltasAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+            var c3 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                var c1SeedRequests = new List<ServerSeedRequestPacket>();
+                long c1MaxSeq = 0;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                    {
+                        lock (c1SeedRequests)
+                            c1SeedRequests.Add(sr);
+                    }
+                    if (p.Sequence > Volatile.Read(ref c1MaxSeq))
+                        Volatile.Write(ref c1MaxSeq, p.Sequence);
+                };
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => { lock (c1SeedRequests) return c1SeedRequests.Count >= 1; }, description: "c1 initial seed request");
+
+                var sceneId = Guid.NewGuid();
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId, Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1 } }
+                    }
+                });
+                await WaitUntilAsync(() => server.GetStatusSummary().Contains("Scenes=1"), description: "server persisted initial snapshot");
+
+                SceneSnapshotPacket c2Snap = null;
+                long c2MaxSeq = 0;
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                        c2Snap = snap;
+                    if (p.Sequence > Volatile.Read(ref c2MaxSeq))
+                        Volatile.Write(ref c2MaxSeq, p.Sequence);
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                await WaitUntilAsync(() => c2Snap != null, description: "c2 initial snapshot");
+
+                // Client 1 sends edits seq 2..4
+                var actorA = Guid.NewGuid();
+                var actorB = Guid.NewGuid();
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = actorA, Name = "Edit2" });
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = actorA, Name = "Edit3" });
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = actorA, Name = "Edit4" });
+                await WaitUntilAsync(() => Volatile.Read(ref c2MaxSeq) >= 4, description: "seq 2..4 delivered");
+
+                // Server requests checkpoint at TargetSequence = 4
+                bool requested = server.RequestCheckpoint("Test compaction");
+                Assert(requested, "RequestCheckpoint should succeed");
+                await WaitUntilAsync(() => { lock (c1SeedRequests) return c1SeedRequests.Count >= 2; }, description: "c1 checkpoint seed request");
+                ServerSeedRequestPacket cpReq;
+                lock (c1SeedRequests)
+                    cpReq = c1SeedRequests[1];
+                Assert(!cpReq.IsInitialSeed && cpReq.TargetSequence == 4, $"Expected TargetSequence=4, got {cpReq.TargetSequence}");
+
+                // Client 2 sends in-flight edits seq 5..6 BEFORE Client 1 uploads checkpoint
+                c2.SendPacket(new ActorNameChangedPacket { ActorId = actorB, Name = "InFlight5" });
+                await WaitUntilAsync(() => Volatile.Read(ref c1MaxSeq) >= 5, description: "in-flight seq 5 committed before seq 6");
+                c2.SendPacket(new ActorNameChangedPacket { ActorId = actorB, Name = "InFlight6" });
+                await WaitUntilAsync(() => Volatile.Read(ref c1MaxSeq) >= 6, description: "in-flight seq 5..6 committed before checkpoint upload");
+
+                // Client 1 uploads checkpoint with BaseSequence = 4
+                byte[] checkpointBytes = new byte[] { 42, 43, 44 };
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    BaseSequence = 4,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = sceneId, Name = "Main", Path = "Content/Main.scene", SceneBytes = checkpointBytes }
+                    }
+                });
+
+                string metaPath = Path.Combine(dataDir, "meta.json");
+                await WaitUntilAsync(() =>
+                {
+                    if (!File.Exists(metaPath)) return false;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
+                        return doc.RootElement.TryGetProperty("SnapshotSequence", out var prop) && prop.GetInt64() == 4;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }, description: "compaction at SnapshotSequence=4 persisted");
+
+                // Client 3 joins: should receive snapshot (Sequence=4) PLUS seq 5 and seq 6
+                SceneSnapshotPacket c3Snap = null;
+                var c3Deltas = new List<ActorNameChangedPacket>();
+                c3.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                        c3Snap = snap;
+                    else if (p is ActorNameChangedPacket anc)
+                    {
+                        lock (c3Deltas)
+                            c3Deltas.Add(anc);
+                    }
+                };
+
+                var (ok3, err3) = await c3.ConnectAsync(new SessionConfig { Username = "Charlie", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok3, $"Client 3 connect failed: {err3}");
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (c3Deltas) return c3Snap != null && c3Deltas.Count >= 2;
+                }, description: "c3 receives compacted snapshot and in-flight deltas");
+
+                Assert(c3Snap.Sequence == 4, $"Expected c3 snapshot Sequence=4, got {c3Snap.Sequence}");
+                Assert(c3Snap.Scenes.Count == 1 && c3Snap.Scenes[0].SceneBytes.SequenceEqual(checkpointBytes), "Expected compacted snapshot bytes");
+                lock (c3Deltas)
+                {
+                    Assert(c3Deltas.Count == 2, $"Expected exactly 2 post-checkpoint deltas, got {c3Deltas.Count}");
+                    Assert(c3Deltas[0].Sequence == 5 && c3Deltas[0].Name == "InFlight5", $"Expected seq 5 InFlight5, got seq {c3Deltas[0].Sequence} {c3Deltas[0].Name}");
+                    Assert(c3Deltas[1].Sequence == 6 && c3Deltas[1].Name == "InFlight6", $"Expected seq 6 InFlight6, got seq {c3Deltas[1].Sequence} {c3Deltas[1].Name}");
+                }
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                c3.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_DriftDetection_DetectsMismatchAndRecoveryAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+
+            try
+            {
+                var (started, startErr) = await server.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started, $"Dedicated server start failed: {startErr}");
+
+                ServerSeedRequestPacket seedReq = null;
+                int c1HealthCount = 0;
+                c1.PacketReceived += (p, _) =>
+                {
+                    if (p is ServerSeedRequestPacket sr)
+                        seedReq = sr;
+                };
+                c1.SyncHealthChanged += () => Interlocked.Increment(ref c1HealthCount);
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok1, $"Client 1 connect failed: {err1}");
+                await WaitUntilAsync(() => seedReq != null, description: "c1 seed request");
+
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = Guid.NewGuid(), Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1, 2 } }
+                    }
+                });
+                await WaitUntilAsync(() => server.GetStatusSummary().Contains("Scenes=1"), description: "server persisted initial snapshot");
+
+                var c2Snapshots = new List<SceneSnapshotPacket>();
+                var c2HealthStates = new List<bool?>();
+                long c2MaxSeq = 0;
+                c2.PacketReceived += (p, _) =>
+                {
+                    if (p is SceneSnapshotPacket snap)
+                    {
+                        lock (c2Snapshots)
+                            c2Snapshots.Add(snap);
+                    }
+                    if (p.Sequence > Volatile.Read(ref c2MaxSeq))
+                        Volatile.Write(ref c2MaxSeq, p.Sequence);
+                };
+                c2.SyncHealthChanged += () =>
+                {
+                    lock (c2HealthStates)
+                        c2HealthStates.Add(c2.IsInSync);
+                };
+
+                var (ok2, err2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server.BoundPort });
+                Assert(ok2, $"Client 2 connect failed: {err2}");
+                await WaitUntilAsync(() => { lock (c2Snapshots) return c2Snapshots.Count >= 1; }, description: "c2 initial snapshot");
+
+                // 1. Both report matching checksum at seq 1 -> both receive IsInSync == true
+                c1.SendPacket(new SceneChecksumPacket { Sequence = 1, ChecksumSha256 = "hash_seq1", SceneCount = 1, ActorCount = 3 });
+                c2.SendPacket(new SceneChecksumPacket { Sequence = 1, ChecksumSha256 = "hash_seq1", SceneCount = 1, ActorCount = 3 });
+
+                await WaitUntilAsync(() =>
+                {
+                    if (Volatile.Read(ref c1HealthCount) < 1 || c1.IsInSync != true) return false;
+                    lock (c2HealthStates) return c2HealthStates.Count >= 1 && c2.IsInSync == true;
+                }, description: "both clients receive IsInSync=true at seq 1");
+
+                // 2. Advance to seq 2, c2 reports mismatched checksum -> c2 receives IsInSync == false
+                c1.SendPacket(new ActorNameChangedPacket { ActorId = Guid.NewGuid(), Name = "Updated" });
+                await WaitUntilAsync(() => Volatile.Read(ref c2MaxSeq) >= 2, description: "seq 2 reached on c2");
+
+                int beforeDriftCount;
+                lock (c2HealthStates) beforeDriftCount = c2HealthStates.Count;
+                c1.SendPacket(new SceneChecksumPacket { Sequence = 2, ChecksumSha256 = "hash_seq2_good", SceneCount = 1, ActorCount = 3 });
+                c2.SendPacket(new SceneChecksumPacket { Sequence = 2, ChecksumSha256 = "hash_seq2_BAD", SceneCount = 1, ActorCount = 3 });
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (c2HealthStates) return c2HealthStates.Count > beforeDriftCount && c2.IsInSync == false;
+                }, description: "c2 receives IsInSync=false on drift");
+
+                // 3. c2 resyncs and reports matching checksum -> c2 receives IsInSync == true
+                int beforeRecoverCount;
+                lock (c2HealthStates) beforeRecoverCount = c2HealthStates.Count;
+                c2.RequestResync("Recover from drift");
+                await WaitUntilAsync(() => { lock (c2Snapshots) return c2Snapshots.Count >= 2; }, description: "c2 resync snapshot");
+
+                c2.SendPacket(new SceneChecksumPacket { Sequence = 2, ChecksumSha256 = "hash_seq2_good", SceneCount = 1, ActorCount = 3 });
+                await WaitUntilAsync(() =>
+                {
+                    lock (c2HealthStates) return c2HealthStates.Count > beforeRecoverCount && c2.IsInSync == true;
+                }, description: "c2 recovers to IsInSync=true");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                server.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private static async Task DedicatedServer_MultiClientChaosConvergenceAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server1 = new DedicatedRoomServer(_ => { });
+            var server2 = new DedicatedRoomServer(_ => { });
+            var clients = new List<CollaborateClient>();
+
+            try
+            {
+                var (started1, errStart1) = await server1.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started1, $"Server 1 start failed: {errStart1}");
+
+                var c1 = new CollaborateClient();
+                var c2 = new CollaborateClient();
+                var c3 = new CollaborateClient();
+                var c4 = new CollaborateClient();
+                clients.AddRange(new[] { c1, c2, c3, c4 });
+
+                var m1 = new ChaosSceneModel();
+                var m2 = new ChaosSceneModel();
+                var m3 = new ChaosSceneModel();
+                var m4 = new ChaosSceneModel();
+
+                ServerSeedRequestPacket c1SeedReq = null;
+                var checkpointReqs = new List<(CollaborateClient Client, ChaosSceneModel Model, long TargetSeq)>();
+                string latestScriptSha = null;
+                int latestScriptRev = 0;
+                object scriptMetaLock = new object();
+
+                void AttachModel(CollaborateClient client, ChaosSceneModel model, bool trackSeed)
+                {
+                    client.PacketReceived += (p, _) =>
+                    {
+                        if (trackSeed && p is ServerSeedRequestPacket sr)
+                        {
+                            if (sr.IsInitialSeed)
+                                c1SeedReq = sr;
+                            else
+                            {
+                                lock (checkpointReqs)
+                                    checkpointReqs.Add((client, model, sr.TargetSequence));
+                            }
+                        }
+                        if (p is ScriptManifestPacket sm && sm.Files.Count > 0)
+                        {
+                            lock (scriptMetaLock)
+                            {
+                                latestScriptSha = sm.Files[0].Sha256;
+                                latestScriptRev = sm.Files[0].Revision;
+                            }
+                        }
+                        else if (p is ScriptCommittedPacket sc)
+                        {
+                            lock (scriptMetaLock)
+                            {
+                                latestScriptSha = sc.NewSha256;
+                                latestScriptRev = sc.NewRevision;
+                            }
+                        }
+                        model.ApplyPacket(p);
+                    };
+                }
+
+                AttachModel(c1, m1, trackSeed: true);
+                AttachModel(c2, m2, trackSeed: false);
+                AttachModel(c3, m3, trackSeed: false);
+                AttachModel(c4, m4, trackSeed: false);
+
+                var (ok1, err1) = await c1.ConnectAsync(new SessionConfig { Username = "Chaos1", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok1, $"c1 connect failed: {err1}");
+                await WaitUntilAsync(() => c1SeedReq != null, description: "c1 seed request");
+
+                // Seed initial state with 10 actors and 1 script
+                var seedIds = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToList();
+                var initialActors = seedIds.Select((id, idx) => new ChaosActor
+                {
+                    Id = id,
+                    Name = $"Actor_{idx}",
+                    OrderInParent = idx,
+                    IsActive = true,
+                    Transform = new NetTransform(new NetVec3(idx, 0, 0), new NetQuat(0, 0, 0, 1), new NetFloat3(1, 1, 1)),
+                    ActorJson = "{}"
+                }).ToList();
+
+                m1.SeedInitial(initialActors);
+                c1.SendPacket(new SceneSnapshotUploadPacket
+                {
+                    ResetRoom = false,
+                    Scenes = new List<SceneEntryDto>
+                    {
+                        new SceneEntryDto { SceneId = Guid.NewGuid(), Name = "ChaosScene", Path = "Content/Chaos.scene", SceneBytes = ChaosSceneModel.SerializeActors(initialActors) }
+                    }
+                });
+                c1.SendPacket(new ScriptManifestUploadPacket
+                {
+                    ResetScripts = true,
+                    Files = new List<ScriptFileContentDto>
+                    {
+                        new ScriptFileContentDto { RelativePath = "Game/Chaos.cs", ContentUtf8 = "class Chaos { int v = 0; }", Revision = 1, LastAuthor = "Chaos1" }
+                    }
+                });
+
+                await WaitUntilAsync(() =>
+                {
+                    lock (scriptMetaLock) return latestScriptRev == 1;
+                }, description: "initial script manifest");
+
+                Assert((await c2.ConnectAsync(new SessionConfig { Username = "Chaos2", Host = "127.0.0.1", Port = server1.BoundPort })).Success, "c2 connect");
+                Assert((await c3.ConnectAsync(new SessionConfig { Username = "Chaos3", Host = "127.0.0.1", Port = server1.BoundPort })).Success, "c3 connect");
+                Assert((await c4.ConnectAsync(new SessionConfig { Username = "Chaos4", Host = "127.0.0.1", Port = server1.BoundPort })).Success, "c4 connect");
+
+                await WaitUntilAsync(
+                    () => m2.HasSnapshot && !c2.IsCatchingUp && m3.HasSnapshot && !c3.IsCatchingUp && m4.HasSnapshot && !c4.IsCatchingUp,
+                    description: "all 4 clients received initial snapshot");
+
+                // 220 randomized concurrent operations across 4 clients (each client owns a disjoint actor partition so concurrent writes commute)
+                var rng = new Random(42);
+                var clientActors = new List<Guid>[4];
+                for (int w = 0; w < 4; w++)
+                    clientActors[w] = new List<Guid>();
+                for (int i = 0; i < seedIds.Count; i++)
+                    clientActors[i % 4].Add(seedIds[i]);
+
+                bool c4Rejoined = false;
+                var activeWriters = new[] { c1, c2, c3, c4 };
+                var activeModels = new[] { m1, m2, m3, m4 };
+
+                void SendAndApplyLocal(int wIdx, Packet pkt)
+                {
+                    activeModels[wIdx].ApplyPacket(pkt);
+                    activeWriters[wIdx].SendPacket(pkt);
+                }
+
+                for (int op = 0; op < 220; op++)
+                {
+                    if (op == 90)
+                    {
+                        // Mid-run checkpoint request
+                        server1.RequestCheckpoint("Chaos mid-run checkpoint");
+                    }
+                    else if (op == 120)
+                    {
+                        // Disconnect c4 mid-run
+                        c4.Stop();
+                    }
+                    else if (op == 160 && !c4Rejoined)
+                    {
+                        // Late rejoin as a fresh client instance
+                        c4 = new CollaborateClient();
+                        m4 = new ChaosSceneModel();
+                        AttachModel(c4, m4, trackSeed: false);
+                        clients.Add(c4);
+                        var (reOk, reErr) = await c4.ConnectAsync(new SessionConfig { Username = "Chaos4_Rejoin", Host = "127.0.0.1", Port = server1.BoundPort });
+                        Assert(reOk, $"c4 rejoin failed: {reErr}");
+                        await WaitUntilAsync(() => m4.HasSnapshot && !c4.IsCatchingUp, description: "c4 rejoin catchup complete");
+                        activeWriters[3] = c4;
+                        activeModels[3] = m4;
+                        c4Rejoined = true;
+                    }
+
+                    // Process any pending checkpoint upload once the target client reaches TargetSequence
+                    (CollaborateClient Client, ChaosSceneModel Model, long TargetSeq)? pendingCp = null;
+                    lock (checkpointReqs)
+                    {
+                        if (checkpointReqs.Count > 0 && checkpointReqs[0].Model.MaxSequence >= checkpointReqs[0].TargetSeq)
+                        {
+                            pendingCp = checkpointReqs[0];
+                            checkpointReqs.RemoveAt(0);
+                        }
+                    }
+                    if (pendingCp.HasValue)
+                    {
+                        var cp = pendingCp.Value;
+                        byte[] cpBytes = cp.Model.SerializeSnapshotAtOrCurrent();
+                        cp.Client.SendPacket(new SceneSnapshotUploadPacket
+                        {
+                            ResetRoom = false,
+                            BaseSequence = cp.TargetSeq,
+                            Scenes = new List<SceneEntryDto>
+                            {
+                                new SceneEntryDto { SceneId = Guid.NewGuid(), Name = "ChaosScene", Path = "Content/Chaos.scene", SceneBytes = cpBytes }
+                            }
+                        });
+                    }
+
+                    int activeCount = (op >= 120 && !c4Rejoined) ? 3 : 4;
+                    int wIdx = op % activeCount;
+                    if (!activeWriters[wIdx].IsRunning) wIdx = 0;
+
+                    int kind = rng.Next(100);
+                    if (kind < 20)
+                    {
+                        // Spawn
+                        var newId = Guid.NewGuid();
+                        clientActors[wIdx].Add(newId);
+                        SendAndApplyLocal(wIdx, new ActorSpawnedPacket
+                        {
+                            RootActorId = newId,
+                            ParentId = Guid.Empty,
+                            OrderInParent = op,
+                            ActorBytes = Encoding.UTF8.GetBytes($"Spawned_{op}")
+                        });
+                    }
+                    else if (kind < 30)
+                    {
+                        // Delete (keep at least 2 actors per partition)
+                        if (clientActors[wIdx].Count > 2)
+                        {
+                            int idx = rng.Next(clientActors[wIdx].Count);
+                            Guid delId = clientActors[wIdx][idx];
+                            clientActors[wIdx].RemoveAt(idx);
+                            SendAndApplyLocal(wIdx, new ActorDeletedPacket { ActorIds = new[] { delId } });
+                        }
+                    }
+                    else if (kind < 55)
+                    {
+                        // Rename
+                        Guid targetId = clientActors[wIdx][rng.Next(clientActors[wIdx].Count)];
+                        SendAndApplyLocal(wIdx, new ActorNameChangedPacket { ActorId = targetId, Name = $"Renamed_{op}" });
+                    }
+                    else if (kind < 75)
+                    {
+                        // Transform
+                        Guid targetId = clientActors[wIdx][rng.Next(clientActors[wIdx].Count)];
+                        SendAndApplyLocal(wIdx, new ActorTransformPacket
+                        {
+                            ActorIds = new[] { targetId },
+                            LocalTransforms = new[]
+                            {
+                                new NetTransform(
+                                    new NetVec3((float)rng.NextDouble() * 100f, (float)rng.NextDouble() * 100f, (float)rng.NextDouble() * 100f),
+                                    new NetQuat(0, 0, 0, 1),
+                                    new NetFloat3(1, 1, 1))
+                            },
+                            IsFinal = true
+                        });
+                    }
+                    else if (kind < 88)
+                    {
+                        // Property patch
+                        Guid targetId = clientActors[wIdx][rng.Next(clientActors[wIdx].Count)];
+                        SendAndApplyLocal(wIdx, new ActorPropertiesPacket
+                        {
+                            ActorId = targetId,
+                            Name = $"PropName_{op}",
+                            IsActive = (op % 2) == 0,
+                            LocalTransform = new NetTransform(new NetVec3(op, 1, 2), new NetQuat(0, 0, 0, 1), new NetFloat3(1, 1, 1)),
+                            ActorJson = $"{{\"Tag\":{op}}}"
+                        });
+                    }
+                    else if (kind < 95)
+                    {
+                        // Edit lock acquire/release
+                        Guid targetId = clientActors[wIdx][rng.Next(clientActors[wIdx].Count)];
+                        activeWriters[wIdx].RequestEditLock(new[] { targetId }, (op % 2) == 0);
+                    }
+                    else
+                    {
+                        // Script commit (using latest known SHA)
+                        string baseSha;
+                        lock (scriptMetaLock)
+                            baseSha = latestScriptSha;
+                        activeWriters[wIdx].SendPacket(new ScriptCommitRequestPacket
+                        {
+                            RelativePath = "Game/Chaos.cs",
+                            BaseSha256 = baseSha,
+                            ContentUtf8 = $"class Chaos {{ int v = {op}; }}"
+                        });
+                    }
+
+                    if (op % 4 == 3)
+                        await Task.Delay(1);
+                }
+
+                // Wait for all 4 active clients to converge to the exact same state hash
+                try
+                {
+                    await WaitUntilAsync(() =>
+                    {
+                        if (!m4.HasSnapshot || m1.ScriptCount != 1 || m4.ScriptCount != 1)
+                            return false;
+                        string s1 = m1.ComputeStateHash();
+                        return s1 == m2.ComputeStateHash() && s1 == m3.ComputeStateHash() && s1 == m4.ComputeStateHash();
+                    }, timeoutMs: 5000, description: "all 4 chaos clients converge to identical state hash");
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new InvalidOperationException(
+                        $"{ex.Message} | m1=(snap={m1.HasSnapshot},seq={m1.MaxSequence},scr={m1.ScriptCount},act={m1.ActorCount},h={m1.ComputeStateHash()}) " +
+                        $"m2=(snap={m2.HasSnapshot},seq={m2.MaxSequence},scr={m2.ScriptCount},act={m2.ActorCount},h={m2.ComputeStateHash()}) " +
+                        $"m3=(snap={m3.HasSnapshot},seq={m3.MaxSequence},scr={m3.ScriptCount},act={m3.ActorCount},h={m3.ComputeStateHash()}) " +
+                        $"m4=(snap={m4.HasSnapshot},seq={m4.MaxSequence},scr={m4.ScriptCount},act={m4.ActorCount},h={m4.ComputeStateHash()}) | diff(m1,m4)={ChaosSceneModel.DescribeDiff(m1, m4)}");
+                }
+
+                string h1 = m1.ComputeStateHash();
+                string h2 = m2.ComputeStateHash();
+                string h3 = m3.ComputeStateHash();
+                string h4 = m4.ComputeStateHash();
+                Assert(h1 == h2 && h2 == h3 && h3 == h4, $"Live chaos clients diverged! h1={h1}, h2={h2}, h3={h3}, h4={h4}");
+
+                long maxSeenSeq = new[] { m1.MaxSequence, m2.MaxSequence, m3.MaxSequence, m4.MaxSequence }.Max();
+
+                // Stop all clients and server1, then restart server2 on the same dataDir
+                foreach (var c in clients)
+                    c.Stop();
+                server1.Stop();
+
+                var (started2, errStart2) = await server2.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started2, $"Server 2 restart failed: {errStart2}");
+
+                var cLate = new CollaborateClient();
+                var mLate = new ChaosSceneModel();
+                clients.Add(cLate);
+                AttachModel(cLate, mLate, trackSeed: false);
+
+                var (okLate, errLate) = await cLate.ConnectAsync(new SessionConfig { Username = "PostRestartJoiner", Host = "127.0.0.1", Port = server2.BoundPort });
+                Assert(okLate, $"Post-restart joiner connect failed: {errLate}");
+
+                await WaitUntilAsync(() => mLate.HasSnapshot && mLate.MaxSequence >= maxSeenSeq && mLate.ScriptCount == 1,
+                    timeoutMs: 8000, description: "post-restart joiner catches up to full state");
+
+                string hLate = mLate.ComputeStateHash();
+                Assert(hLate == h1, $"Post-restart joiner diverged from live clients! expected={h1}, got={hLate}");
+            }
+            finally
+            {
+                foreach (var c in clients)
+                    c.Stop();
+                server1.Stop();
+                server2.Stop();
+                DeleteTempDataDir(dataDir);
+            }
+        }
+
+        private sealed class ChaosActor
+        {
+            public Guid Id { get; set; }
+            public string Name { get; set; }
+            public int OrderInParent { get; set; }
+            public bool IsActive { get; set; }
+            public NetTransform Transform { get; set; }
+            public string ActorJson { get; set; }
+        }
+
+        private sealed class ChaosSceneModel
+        {
+            private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions { IncludeFields = true };
+            private readonly object _lock = new object();
+            private readonly Dictionary<Guid, ChaosActor> _actors = new Dictionary<Guid, ChaosActor>();
+            private readonly Dictionary<Guid, List<string>> _trace = new Dictionary<Guid, List<string>>();
+            private readonly Dictionary<string, string> _scripts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            private void AddTrace(Guid id, string msg)
+            {
+                if (!_trace.TryGetValue(id, out var list))
+                {
+                    list = new List<string>();
+                    _trace[id] = list;
+                }
+                list.Add(msg);
+            }
+            private long _maxSequence;
+            private bool _hasSnapshot;
+
+            public long MaxSequence { get { lock (_lock) return _maxSequence; } }
+            public bool HasSnapshot { get { lock (_lock) return _hasSnapshot; } }
+            public int ScriptCount { get { lock (_lock) return _scripts.Count; } }
+            public int ActorCount { get { lock (_lock) return _actors.Count; } }
+
+            public static byte[] SerializeActors(List<ChaosActor> actors)
+            {
+                return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(actors, JsonOpts));
+            }
+
+            public void SeedInitial(List<ChaosActor> actors)
+            {
+                lock (_lock)
+                {
+                    _actors.Clear();
+                    foreach (var a in actors)
+                        _actors[a.Id] = new ChaosActor
+                        {
+                            Id = a.Id,
+                            Name = a.Name,
+                            OrderInParent = a.OrderInParent,
+                            IsActive = a.IsActive,
+                            Transform = a.Transform,
+                            ActorJson = a.ActorJson
+                        };
+                    _hasSnapshot = true;
+                }
+            }
+
+            public byte[] SerializeSnapshotAtOrCurrent()
+            {
+                lock (_lock)
+                    return SerializeActors(_actors.Values.OrderBy(a => a.Id).ToList());
+            }
+
+            public void ApplyPacket(Packet p)
+            {
+                lock (_lock)
+                {
+                    if (p.Sequence > _maxSequence)
+                        _maxSequence = p.Sequence;
+
+                    switch (p)
+                    {
+                        case SceneSnapshotPacket snap:
+                        {
+                            _actors.Clear();
+                            if (snap.Scenes != null && snap.Scenes.Count > 0 && snap.Scenes[0].SceneBytes != null)
+                            {
+                                var list = JsonSerializer.Deserialize<List<ChaosActor>>(Encoding.UTF8.GetString(snap.Scenes[0].SceneBytes), JsonOpts);
+                                if (list != null)
+                                {
+                                    foreach (var a in list)
+                                    {
+                                        _actors[a.Id] = a;
+                                        AddTrace(a.Id, $"snap(seq={snap.Sequence},x={a.Transform.Translation.X:F2},tag={a.ActorJson})");
+                                    }
+                                }
+                            }
+                            _hasSnapshot = true;
+                            break;
+                        }
+                        case ActorSpawnedPacket spawned:
+                        {
+                            _actors[spawned.RootActorId] = new ChaosActor
+                            {
+                                Id = spawned.RootActorId,
+                                Name = spawned.ActorBytes != null ? Encoding.UTF8.GetString(spawned.ActorBytes) : "Spawned",
+                                OrderInParent = spawned.OrderInParent,
+                                IsActive = true,
+                                Transform = new NetTransform(new NetVec3(0, 0, 0), new NetQuat(0, 0, 0, 1), new NetFloat3(1, 1, 1)),
+                                ActorJson = "{}"
+                            };
+                            break;
+                        }
+                        case ActorDeletedPacket deleted:
+                        {
+                            if (deleted.ActorIds != null)
+                            {
+                                foreach (var id in deleted.ActorIds)
+                                    _actors.Remove(id);
+                            }
+                            break;
+                        }
+                        case ActorNameChangedPacket renamed:
+                        {
+                            if (_actors.TryGetValue(renamed.ActorId, out var a))
+                                a.Name = renamed.Name;
+                            break;
+                        }
+                        case ActorTransformPacket xform:
+                        {
+                            if (xform.ActorIds != null && xform.LocalTransforms != null)
+                            {
+                                int count = Math.Min(xform.ActorIds.Length, xform.LocalTransforms.Length);
+                                for (int i = 0; i < count; i++)
+                                {
+                                    if (_actors.TryGetValue(xform.ActorIds[i], out var a))
+                                    {
+                                        a.Transform = xform.LocalTransforms[i];
+                                        AddTrace(a.Id, $"xform(seq={xform.Sequence},x={a.Transform.Translation.X:F2})");
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case ActorPropertiesPacket props:
+                        {
+                            if (_actors.TryGetValue(props.ActorId, out var a))
+                            {
+                                a.Name = props.Name;
+                                a.IsActive = props.IsActive;
+                                a.Transform = props.LocalTransform;
+                                a.ActorJson = props.ActorJson;
+                                AddTrace(a.Id, $"props(seq={props.Sequence},x={a.Transform.Translation.X:F2},tag={a.ActorJson})");
+                            }
+                            break;
+                        }
+                        case ScriptManifestPacket sm:
+                        {
+                            _scripts.Clear();
+                            if (sm.Files != null)
+                            {
+                                foreach (var f in sm.Files)
+                                    _scripts[f.RelativePath] = $"{f.Revision}:{f.Sha256}";
+                            }
+                            break;
+                        }
+                        case ScriptCommittedPacket sc:
+                        {
+                            if (sc.IsDeleted)
+                                _scripts.Remove(sc.RelativePath);
+                            else
+                                _scripts[sc.RelativePath] = $"{sc.NewRevision}:{sc.NewSha256}";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            public string ComputeStateHash()
+            {
+                lock (_lock)
+                {
+                    var sb = new StringBuilder();
+                    foreach (var a in _actors.Values.OrderBy(x => x.Id))
+                    {
+                        sb.Append(a.Id).Append('|')
+                          .Append(a.Name).Append('|')
+                          .Append(a.OrderInParent).Append('|')
+                          .Append(a.IsActive).Append('|')
+                          .Append(a.Transform.Translation.X.ToString("R")).Append(',')
+                          .Append(a.Transform.Translation.Y.ToString("R")).Append(',')
+                          .Append(a.Transform.Translation.Z.ToString("R")).Append('|')
+                          .Append(a.ActorJson).Append('\n');
+                    }
+                    foreach (var s in _scripts.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+                        sb.Append(s.Key).Append('=').Append(s.Value).Append('\n');
+
+                    byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+                    return Convert.ToHexString(hash);
+                }
+            }
+
+            public static string DescribeDiff(ChaosSceneModel a, ChaosSceneModel b)
+            {
+                lock (a._lock)
+                lock (b._lock)
+                {
+                    foreach (var kv in a._actors)
+                    {
+                        if (!b._actors.TryGetValue(kv.Key, out var other))
+                            return $"missing_in_b:{kv.Key}";
+                        string sa = JsonSerializer.Serialize(kv.Value, JsonOpts);
+                        string sb = JsonSerializer.Serialize(other, JsonOpts);
+                        if (sa != sb)
+                        {
+                            string ta = a._trace.TryGetValue(kv.Key, out var la) ? string.Join(";", la) : "";
+                            string tb = b._trace.TryGetValue(kv.Key, out var lb) ? string.Join(";", lb) : "";
+                            return $"actor_diff:{kv.Key} A={sa} B={sb} | traceA=[{ta}] | traceB=[{tb}]";
+                        }
+                    }
+                    foreach (var kv in b._actors)
+                    {
+                        if (!a._actors.ContainsKey(kv.Key))
+                            return $"extra_in_b:{kv.Key}";
+                    }
+                    return "scripts_diff";
+                }
             }
         }
 

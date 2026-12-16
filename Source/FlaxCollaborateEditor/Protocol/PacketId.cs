@@ -43,6 +43,9 @@ namespace FlaxCollaborate.Protocol
         ActorPrefabLink = 63,
         ServerSeedRequest = 64,
         SceneSnapshotUpload = 65,
+        SceneChecksum = 66,
+        SyncHealth = 67,
+        SceneLifecycle = 68,
 
         // Script Drafts
         ScriptManifest = 90,

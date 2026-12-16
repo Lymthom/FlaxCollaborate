@@ -20,6 +20,7 @@ A real-time, **Roblox Studio Team Create**–style collaborative editing plugin 
   - Interpolated colored 3D camera avatars, floating username pills, **Teleport to User**, and **Follow User** camera modes.
   - Dockable **Team Create** window (`Window -> Team Create (Collaborate)` or via the Status Bar indicator) with **Session**, **Collaborators**, **Drafts**, and **Chat & Activity** tabs.
 - **Play Mode Support:** Entering Play Mode marks your status as `Playing` and queues incoming scene edits until you return to Edit Mode.
+- **Drift Detection, Missing-Asset Warnings & Auto-Reconnect:** Periodic scene checksums verify all editors stay in sync (with a Status Bar `Drift!` alert + one-click **Resync**), missing local `.flax` asset references prompt you to `git pull`, and unexpected network drops automatically reconnect with exponential backoff.
 
 ## Requirements
 

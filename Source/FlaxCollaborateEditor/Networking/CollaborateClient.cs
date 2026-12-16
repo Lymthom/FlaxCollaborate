@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Sockets;
@@ -17,14 +18,17 @@ namespace FlaxCollaborate.Networking
         private readonly object _stateLock = new object();
         private readonly Dictionary<int, CollaboratorInfo> _users = new Dictionary<int, CollaboratorInfo>();
         private readonly Dictionary<Guid, int> _locks = new Dictionary<Guid, int>();
-        private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
+        private readonly ConcurrentQueue<byte[]> _sendQueue = new ConcurrentQueue<byte[]>();
+        private readonly SemaphoreSlim _sendSignal = new SemaphoreSlim(0);
 
         private TcpClient _tcp;
         private NetworkStream _stream;
         private CancellationTokenSource _cts;
         private Task _receiveTask;
+        private Task _sendTask;
         private Task _watchdogTask;
         private long _lastReceivedTickMs;
+        private long _lastAppliedSequence;
         private int _localPingMs;
         private bool _isRunning;
         private string _disconnectReason;
@@ -38,9 +42,14 @@ namespace FlaxCollaborate.Networking
         public bool IsHost => false;
         public bool IsDedicatedServer { get; private set; }
         public bool ServerHasState { get; private set; }
+        public bool IsCatchingUp { get; private set; }
         public CollaboratorInfo LocalUser { get; private set; }
         public SessionConfig Config { get; private set; }
         public int LocalPingMs => Volatile.Read(ref _localPingMs);
+        public long LastAppliedSequence => Interlocked.Read(ref _lastAppliedSequence);
+        public bool? IsInSync { get; private set; }
+        public string SyncHealthSummary { get; private set; }
+        public bool WasKickedOrRejected { get; private set; }
         public SessionFeedStore Feed { get; } = new SessionFeedStore();
 
         public event Action<Packet, int> PacketReceived;
@@ -48,6 +57,7 @@ namespace FlaxCollaborate.Networking
         public event Action LocksChanged;
         public event Action<string> Disconnected;
         public event Action<string> LogMessage;
+        public event Action SyncHealthChanged;
 
         public async Task<(bool Success, string Error)> ConnectAsync(SessionConfig config, CancellationToken ct = default)
         {
@@ -58,6 +68,7 @@ namespace FlaxCollaborate.Networking
             {
                 if (_isRunning)
                     return (false, "Client is already connected.");
+                WasKickedOrRejected = false;
             }
 
             TcpClient tcp = new TcpClient();
@@ -96,6 +107,7 @@ namespace FlaxCollaborate.Networking
 
                     if (!resp.Accepted)
                     {
+                        WasKickedOrRejected = true;
                         tcp.Close();
                         return (false, string.IsNullOrEmpty(resp.RejectReason) ? "Connection rejected by host." : resp.RejectReason);
                     }
@@ -105,12 +117,16 @@ namespace FlaxCollaborate.Networking
                         Config = config;
                         IsDedicatedServer = resp.IsDedicatedServer;
                         ServerHasState = resp.ServerHasState;
+                        IsCatchingUp = resp.IsDedicatedServer && resp.ServerHasState;
                         _tcp = tcp;
                         _stream = stream;
                         _users.Clear();
                         _locks.Clear();
                         Feed.Clear();
                         _disconnectReason = null;
+                        IsInSync = null;
+                        SyncHealthSummary = null;
+                        Interlocked.Exchange(ref _lastAppliedSequence, 0);
                         Interlocked.Exchange(ref _localPingMs, 0);
                         Interlocked.Exchange(ref _lastReceivedTickMs, Environment.TickCount64);
 
@@ -124,9 +140,12 @@ namespace FlaxCollaborate.Networking
                         };
                         _users[LocalUser.Id] = LocalUser;
 
+                        while (_sendQueue.TryDequeue(out _)) { }
+                        while (_sendSignal.Wait(0)) { }
                         _cts = new CancellationTokenSource();
                         _isRunning = true;
                         _receiveTask = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+                        _sendTask = Task.Run(() => SendLoopAsync(_cts.Token));
                         _watchdogTask = Task.Run(() => WatchdogLoopAsync(_cts.Token));
                     }
 
@@ -188,19 +207,7 @@ namespace FlaxCollaborate.Networking
 
             packet.SenderId = LocalUser.Id;
             byte[] frame = PacketFraming.EncodeFrame(packet);
-            CancellationToken ct = _cts?.Token ?? CancellationToken.None;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await SendFrameSerializedAsync(frame, ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Receive loop handles connection loss.
-                }
-            });
+            EnqueueOutboundFrame(frame);
         }
 
         public void SendChat(string text)
@@ -269,7 +276,8 @@ namespace FlaxCollaborate.Networking
             SendPacket(new SceneSnapshotUploadPacket
             {
                 Scenes = scenes ?? new List<SceneEntryDto>(),
-                ResetRoom = resetRoom
+                ResetRoom = resetRoom,
+                BaseSequence = LastAppliedSequence
             });
         }
 
@@ -290,6 +298,9 @@ namespace FlaxCollaborate.Networking
             if (!IsRunning)
                 return;
 
+            if (IsDedicatedServer)
+                IsCatchingUp = true;
+
             SendPacket(new ResyncRequestPacket
             {
                 Reason = reason ?? "Manual resync"
@@ -309,6 +320,14 @@ namespace FlaxCollaborate.Networking
 
         public void Stop(string reason = "Session closed")
         {
+            StopInternal(reason, explicitStop: true);
+        }
+
+        private void StopInternal(string reason, bool explicitStop)
+        {
+            if (explicitStop)
+                WasKickedOrRejected = true;
+
             bool wasRunning;
             string finalReason;
             lock (_stateLock)
@@ -328,7 +347,7 @@ namespace FlaxCollaborate.Networking
         public void Dispose()
         {
             Stop("Disposed");
-            _writeLock.Dispose();
+            _sendSignal.Dispose();
         }
 
         private void CleanupInternal()
@@ -340,6 +359,11 @@ namespace FlaxCollaborate.Networking
 
             _users.Clear();
             _locks.Clear();
+            while (_sendQueue.TryDequeue(out _)) { }
+            Interlocked.Exchange(ref _lastAppliedSequence, 0);
+            IsCatchingUp = false;
+            IsInSync = null;
+            SyncHealthSummary = null;
 
             try { _cts?.Dispose(); } catch { }
             _cts = null;
@@ -347,25 +371,54 @@ namespace FlaxCollaborate.Networking
             _tcp = null;
         }
 
-        private async Task SendFrameSerializedAsync(byte[] frame, CancellationToken ct)
+        private void EnqueueOutboundFrame(byte[] frame)
         {
-            NetworkStream stream;
+            if (frame == null)
+                return;
+
             lock (_stateLock)
             {
                 if (!_isRunning || _stream == null)
                     return;
-                stream = _stream;
             }
 
-            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            _sendQueue.Enqueue(frame);
             try
             {
-                if (IsRunning)
-                    await PacketFraming.WriteFrameAsync(stream, frame, ct).ConfigureAwait(false);
+                _sendSignal.Release();
             }
-            finally
+            catch (ObjectDisposedException)
             {
-                _writeLock.Release();
+            }
+        }
+
+        private async Task SendLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    await _sendSignal.WaitAsync(ct).ConfigureAwait(false);
+                    while (_sendQueue.TryDequeue(out byte[] frame))
+                    {
+                        NetworkStream stream;
+                        lock (_stateLock)
+                        {
+                            if (!_isRunning || _stream == null)
+                                return;
+                            stream = _stream;
+                        }
+
+                        await PacketFraming.WriteFrameAsync(stream, frame, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                StopInternal(ex.Message, explicitStop: false);
             }
         }
 
@@ -406,12 +459,15 @@ namespace FlaxCollaborate.Networking
             }
             finally
             {
-                Stop(reason);
+                StopInternal(reason, explicitStop: false);
             }
         }
 
         private async Task HandleServerPacketAsync(Packet packet, CancellationToken ct)
         {
+            if (packet.Sequence > 0)
+                Interlocked.Exchange(ref _lastAppliedSequence, packet.Sequence);
+
             switch (packet)
             {
                 case HeartbeatPingPacket ping:
@@ -424,7 +480,7 @@ namespace FlaxCollaborate.Networking
                         SenderId = LocalUser?.Id ?? 0,
                         TimestampUtcTicks = ping.TimestampUtcTicks
                     });
-                    await SendFrameSerializedAsync(pongFrame, ct).ConfigureAwait(false);
+                    EnqueueOutboundFrame(pongFrame);
                     break;
                 }
 
@@ -597,6 +653,22 @@ namespace FlaxCollaborate.Networking
                     break;
                 }
 
+                case SceneSnapshotPacket snap:
+                {
+                    if (snap.Sequence > 0)
+                        Interlocked.Exchange(ref _lastAppliedSequence, snap.Sequence);
+                    DispatchEvent(() => PacketReceived?.Invoke(snap, snap.SenderId));
+                    break;
+                }
+
+                case SyncHealthPacket health:
+                {
+                    IsInSync = health.InSync;
+                    SyncHealthSummary = health.Summary;
+                    DispatchEvent(SyncHealthChanged);
+                    break;
+                }
+
                 case KickNoticePacket kick:
                 {
                     string kickReason = string.IsNullOrWhiteSpace(kick.Reason) ? "Kicked by host" : $"Kicked: {kick.Reason}";
@@ -604,8 +676,30 @@ namespace FlaxCollaborate.Networking
                     {
                         _disconnectReason = kickReason;
                     }
+                    WasKickedOrRejected = true;
                     DispatchEvent(() => PacketReceived?.Invoke(kick, kick.SenderId));
-                    Stop(kickReason);
+                    StopInternal(kickReason, explicitStop: true);
+                    break;
+                }
+
+                case ScriptManifestPacket manifest:
+                {
+                    DispatchEvent(() =>
+                    {
+                        PacketReceived?.Invoke(manifest, manifest.SenderId);
+                        IsCatchingUp = false;
+                    });
+                    break;
+                }
+
+                case ServerSeedRequestPacket seedReq:
+                {
+                    DispatchEvent(() =>
+                    {
+                        if (seedReq.IsInitialSeed)
+                            IsCatchingUp = false;
+                        PacketReceived?.Invoke(seedReq, seedReq.SenderId);
+                    });
                     break;
                 }
 
@@ -628,7 +722,7 @@ namespace FlaxCollaborate.Networking
                     long lastRx = Interlocked.Read(ref _lastReceivedTickMs);
                     if (Environment.TickCount64 - lastRx > timeout)
                     {
-                        Stop("Server heartbeat timeout");
+                        StopInternal("Server heartbeat timeout", explicitStop: false);
                         break;
                     }
                 }

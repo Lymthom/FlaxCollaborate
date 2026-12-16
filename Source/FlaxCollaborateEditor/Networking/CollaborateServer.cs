@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -22,6 +23,9 @@ namespace FlaxCollaborate.Networking
             public readonly NetworkStream Stream;
             public readonly SemaphoreSlim WriteLock = new SemaphoreSlim(1, 1);
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
+            private readonly ConcurrentQueue<byte[]> _sendQueue = new ConcurrentQueue<byte[]>();
+            private readonly SemaphoreSlim _sendSignal = new SemaphoreSlim(0);
+            private int _sendLoopStarted;
             public long LastReceivedTickMs;
             public int DisposedFlag;
 
@@ -53,16 +57,63 @@ namespace FlaxCollaborate.Networking
                 }
             }
 
+            public void StartSendLoop(CancellationToken externalCt)
+            {
+                if (Interlocked.Exchange(ref _sendLoopStarted, 1) != 0 || Volatile.Read(ref DisposedFlag) != 0)
+                    return;
+
+                _ = Task.Run(async () =>
+                {
+                    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(Cts.Token, externalCt))
+                    {
+                        try
+                        {
+                            while (!linked.Token.IsCancellationRequested && Volatile.Read(ref DisposedFlag) == 0)
+                            {
+                                await _sendSignal.WaitAsync(linked.Token).ConfigureAwait(false);
+                                while (_sendQueue.TryDequeue(out byte[] frame))
+                                {
+                                    if (Volatile.Read(ref DisposedFlag) != 0)
+                                        return;
+                                    await SendFrameAsync(frame, externalCt).ConfigureAwait(false);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Handled by receive/heartbeat loops.
+                        }
+                    }
+                });
+            }
+
+            public void EnqueueFrame(byte[] frame)
+            {
+                if (frame == null || Volatile.Read(ref DisposedFlag) != 0)
+                    return;
+
+                _sendQueue.Enqueue(frame);
+                try
+                {
+                    _sendSignal.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref DisposedFlag, 1) != 0)
                     return;
 
+                while (_sendQueue.TryDequeue(out _)) { }
                 try { Cts.Cancel(); } catch { }
                 try { Stream.Close(); } catch { }
                 try { Tcp.Close(); } catch { }
                 try { Cts.Dispose(); } catch { }
                 try { WriteLock.Dispose(); } catch { }
+                try { _sendSignal.Dispose(); } catch { }
             }
         }
 
@@ -71,12 +122,14 @@ namespace FlaxCollaborate.Networking
         private readonly Dictionary<int, CollaboratorInfo> _users = new Dictionary<int, CollaboratorInfo>();
         private readonly Dictionary<int, ClientConnection> _clients = new Dictionary<int, ClientConnection>();
         private readonly Dictionary<Guid, int> _locks = new Dictionary<Guid, int>();
+        private readonly Dictionary<int, (long Sequence, string Checksum)> _checksums = new Dictionary<int, (long Sequence, string Checksum)>();
 
         private TcpListener _listener;
         private CancellationTokenSource _cts;
         private Task _acceptTask;
         private Task _heartbeatTask;
         private int _nextUserId = 1;
+        private long _sequence;
         private bool _isRunning;
 
         public CollaborateServer(Action<Action> mainThreadDispatch = null)
@@ -95,9 +148,13 @@ namespace FlaxCollaborate.Networking
         public bool IsHost => true;
         public bool IsDedicatedServer => false;
         public bool ServerHasState => true;
+        public bool IsCatchingUp => false;
         public CollaboratorInfo LocalUser { get; private set; }
         public SessionConfig Config { get; private set; }
         public int LocalPingMs => 0;
+        public long LastAppliedSequence => Interlocked.Read(ref _sequence);
+        public bool? IsInSync { get; private set; }
+        public string SyncHealthSummary { get; private set; }
         public SessionFeedStore Feed { get; } = new SessionFeedStore();
 
         public event Action<Packet, int> PacketReceived;
@@ -105,6 +162,7 @@ namespace FlaxCollaborate.Networking
         public event Action LocksChanged;
         public event Action<string> Disconnected;
         public event Action<string> LogMessage;
+        public event Action SyncHealthChanged;
 
         public Task<(bool Success, string Error)> StartAsync(SessionConfig config, IPAddress bindAddress = null)
         {
@@ -120,9 +178,13 @@ namespace FlaxCollaborate.Networking
                 {
                     Config = config;
                     _nextUserId = 1;
+                    Interlocked.Exchange(ref _sequence, 0);
+                    IsInSync = null;
+                    SyncHealthSummary = null;
                     _users.Clear();
                     _clients.Clear();
                     _locks.Clear();
+                    _checksums.Clear();
                     Feed.Clear();
 
                     LocalUser = new CollaboratorInfo
@@ -317,7 +379,13 @@ namespace FlaxCollaborate.Networking
                     ApplyScriptDraftStatus(LocalUser, draft);
                     DispatchEvent(UsersChanged);
                     break;
+                case SceneChecksumPacket checksum:
+                    UpdateChecksumAndEvaluate(LocalUser.Id, checksum.Sequence, checksum.ChecksumSha256);
+                    return;
             }
+
+            if (IsSceneMutationPacket(packet))
+                packet.Sequence = Interlocked.Increment(ref _sequence);
 
             Broadcast(packet);
         }
@@ -413,18 +481,7 @@ namespace FlaxCollaborate.Networking
             }
 
             byte[] frame = PacketFraming.EncodeFrame(packet);
-            CancellationToken ct = _cts?.Token ?? CancellationToken.None;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await client.SendFrameAsync(frame, ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Receive loop or heartbeat will handle broken connections.
-                }
-            });
+            client.EnqueueFrame(frame);
         }
 
         public void Broadcast(Packet packet, int excludeUserId = -1)
@@ -449,18 +506,7 @@ namespace FlaxCollaborate.Networking
 
             for (int i = 0; i < targets.Length; i++)
             {
-                ClientConnection target = targets[i];
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await target.SendFrameAsync(frame, ct).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Handled by receive/heartbeat loops.
-                    }
-                });
+                targets[i].EnqueueFrame(frame);
             }
         }
 
@@ -499,6 +545,10 @@ namespace FlaxCollaborate.Networking
             _clients.Clear();
             _users.Clear();
             _locks.Clear();
+            _checksums.Clear();
+            Interlocked.Exchange(ref _sequence, 0);
+            IsInSync = null;
+            SyncHealthSummary = null;
 
             try { _cts?.Dispose(); } catch { }
             _cts = null;
@@ -666,6 +716,7 @@ namespace FlaxCollaborate.Networking
                     await client.SendFrameAsync(PacketFraming.EncodeFrame(new SceneSnapshotPacket
                     {
                         SenderId = LocalUser.Id,
+                        Sequence = LastAppliedSequence,
                         Scenes = scenes ?? new List<SceneEntryDto>(),
                         IsResync = false
                     }), serverCt).ConfigureAwait(false);
@@ -681,6 +732,8 @@ namespace FlaxCollaborate.Networking
                         await client.SendFrameAsync(PacketFraming.EncodeFrame(manifest), serverCt).ConfigureAwait(false);
                     }
                 }
+
+                client.StartSendLoop(serverCt);
 
                 // 7. Receive loop
                 using (var linked = CancellationTokenSource.CreateLinkedTokenSource(serverCt, client.Cts.Token))
@@ -743,6 +796,8 @@ namespace FlaxCollaborate.Networking
         private async Task HandleClientPacketAsync(ClientConnection client, Packet packet)
         {
             packet.SenderId = client.UserId;
+            if (IsSceneMutationPacket(packet))
+                packet.Sequence = Interlocked.Increment(ref _sequence);
 
             switch (packet)
             {
@@ -768,10 +823,15 @@ namespace FlaxCollaborate.Networking
                         SendToClient(client.UserId, new SceneSnapshotPacket
                         {
                             SenderId = LocalUser.Id,
+                            Sequence = LastAppliedSequence,
                             Scenes = scenes ?? new List<SceneEntryDto>(),
                             IsResync = true
                         });
                     }
+                    break;
+
+                case SceneChecksumPacket checksum:
+                    UpdateChecksumAndEvaluate(client.UserId, checksum.Sequence, checksum.ChecksumSha256);
                     break;
 
                 case SaveRequestPacket saveReq:
@@ -978,12 +1038,15 @@ namespace FlaxCollaborate.Networking
         private void DisconnectClient(ClientConnection client, string reason)
         {
             bool removed;
+            int remainingClients;
             string userName = $"User {client.UserId}";
             List<Guid> releasedLocks = new List<Guid>();
 
             lock (_stateLock)
             {
                 removed = _clients.Remove(client.UserId);
+                remainingClients = _clients.Count;
+                _checksums.Remove(client.UserId);
                 if (_users.TryGetValue(client.UserId, out CollaboratorInfo info))
                 {
                     userName = info.Name;
@@ -1028,6 +1091,17 @@ namespace FlaxCollaborate.Networking
 
             DispatchEvent(UsersChanged);
             EmitLog($"User '{userName}' (Id={client.UserId}) left: {reason}");
+
+            if (remainingClients == 0)
+            {
+                IsInSync = null;
+                SyncHealthSummary = null;
+                DispatchEvent(SyncHealthChanged);
+            }
+            else
+            {
+                EvaluateSyncHealth();
+            }
         }
 
         private async Task HeartbeatLoopAsync(CancellationToken ct)
@@ -1143,6 +1217,101 @@ namespace FlaxCollaborate.Networking
                 return;
 
             _dispatch(action);
+        }
+
+        private void UpdateChecksumAndEvaluate(int userId, long sequence, string checksum)
+        {
+            if (string.IsNullOrEmpty(checksum))
+                return;
+
+            lock (_stateLock)
+            {
+                _checksums[userId] = (sequence, checksum);
+            }
+
+            EvaluateSyncHealth();
+        }
+
+        private void EvaluateSyncHealth()
+        {
+            if (LocalUser == null)
+                return;
+
+            bool inSync;
+            string summary;
+            long expectedSeq;
+            string expectedChecksum;
+
+            lock (_stateLock)
+            {
+                if (_clients.Count == 0)
+                    return;
+
+                if (!_checksums.TryGetValue(LocalUser.Id, out (long Sequence, string Checksum) hostEntry) || string.IsNullOrEmpty(hostEntry.Checksum))
+                    return;
+
+                expectedSeq = hostEntry.Sequence;
+                expectedChecksum = hostEntry.Checksum;
+
+                int compared = 0;
+                List<string> mismatchedUsers = null;
+
+                foreach (KeyValuePair<int, (long Sequence, string Checksum)> kv in _checksums)
+                {
+                    if (kv.Key == LocalUser.Id || !_clients.ContainsKey(kv.Key))
+                        continue;
+
+                    if (kv.Value.Sequence != hostEntry.Sequence)
+                        continue;
+
+                    compared++;
+                    if (!string.Equals(kv.Value.Checksum, hostEntry.Checksum, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (mismatchedUsers == null)
+                            mismatchedUsers = new List<string>();
+                        string name = _users.TryGetValue(kv.Key, out CollaboratorInfo u) ? u.Name : $"User {kv.Key}";
+                        mismatchedUsers.Add(name);
+                    }
+                }
+
+                if (compared == 0)
+                    return;
+
+                inSync = mismatchedUsers == null || mismatchedUsers.Count == 0;
+                summary = inSync
+                    ? $"In sync (seq {expectedSeq})"
+                    : $"Drift detected: {string.Join(", ", mismatchedUsers)} (seq {expectedSeq})";
+            }
+
+            IsInSync = inSync;
+            SyncHealthSummary = summary;
+            DispatchEvent(SyncHealthChanged);
+
+            Broadcast(new SyncHealthPacket
+            {
+                SenderId = LocalUser.Id,
+                InSync = inSync,
+                Summary = summary,
+                ExpectedSequence = expectedSeq,
+                ExpectedChecksum = expectedChecksum
+            });
+        }
+
+        private static bool IsSceneMutationPacket(Packet packet)
+        {
+            return packet is ActorSpawnedPacket
+                || packet is ActorDeletedPacket
+                || packet is ActorTransformPacket
+                || packet is ActorParentChangedPacket
+                || packet is ActorOrderChangedPacket
+                || packet is ActorNameChangedPacket
+                || packet is ActorActiveChangedPacket
+                || packet is ActorPropertiesPacket
+                || packet is ScriptAddedPacket
+                || packet is ScriptRemovedPacket
+                || packet is ScriptPropertiesPacket
+                || packet is ActorPrefabLinkPacket
+                || packet is SceneLifecyclePacket;
         }
 
         private void EmitLog(string message)

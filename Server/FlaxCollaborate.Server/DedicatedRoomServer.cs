@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -20,6 +21,12 @@ namespace FlaxCollaborate.Server
             public readonly NetworkStream Stream;
             public readonly SemaphoreSlim WriteLock = new SemaphoreSlim(1, 1);
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
+            public readonly object DeliveryLock = new object();
+            public bool ReadyForBroadcast;
+            public readonly Queue<byte[]> PendingBroadcasts = new Queue<byte[]>();
+            private readonly ConcurrentQueue<byte[]> _sendQueue = new ConcurrentQueue<byte[]>();
+            private readonly SemaphoreSlim _sendSignal = new SemaphoreSlim(0);
+            private int _sendLoopStarted;
             public readonly long ConnectedTickMs;
             public long LastReceivedTickMs;
             public int DisposedFlag;
@@ -54,24 +61,74 @@ namespace FlaxCollaborate.Server
                 }
             }
 
+            public void StartSendLoop(CancellationToken externalCt)
+            {
+                if (Interlocked.Exchange(ref _sendLoopStarted, 1) != 0 || Volatile.Read(ref DisposedFlag) != 0)
+                    return;
+
+                _ = Task.Run(async () =>
+                {
+                    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(Cts.Token, externalCt))
+                    {
+                        try
+                        {
+                            while (!linked.Token.IsCancellationRequested && Volatile.Read(ref DisposedFlag) == 0)
+                            {
+                                await _sendSignal.WaitAsync(linked.Token).ConfigureAwait(false);
+                                while (_sendQueue.TryDequeue(out byte[] frame))
+                                {
+                                    if (Volatile.Read(ref DisposedFlag) != 0)
+                                        return;
+                                    await SendFrameAsync(frame, externalCt).ConfigureAwait(false);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Read loop handles disconnect.
+                        }
+                    }
+                });
+            }
+
+            public void EnqueueFrame(byte[] frame)
+            {
+                if (frame == null || Volatile.Read(ref DisposedFlag) != 0)
+                    return;
+
+                _sendQueue.Enqueue(frame);
+                try
+                {
+                    _sendSignal.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
             public void Dispose()
             {
                 if (Interlocked.Exchange(ref DisposedFlag, 1) != 0)
                     return;
 
+                while (_sendQueue.TryDequeue(out _)) { }
                 try { Cts.Cancel(); } catch { }
                 try { Stream.Close(); } catch { }
                 try { Tcp.Close(); } catch { }
                 try { Cts.Dispose(); } catch { }
                 try { WriteLock.Dispose(); } catch { }
+                try { _sendSignal.Dispose(); } catch { }
             }
         }
 
         private readonly Action<string> _log;
         private readonly object _stateLock = new object();
+        private readonly object _broadcastSeqLock = new object();
         private readonly Dictionary<int, CollaboratorInfo> _users = new Dictionary<int, CollaboratorInfo>();
         private readonly Dictionary<int, ClientConnection> _clients = new Dictionary<int, ClientConnection>();
         private readonly Dictionary<Guid, int> _locks = new Dictionary<Guid, int>();
+        private readonly Dictionary<int, (long Sequence, string Checksum, int SceneCount, int ActorCount)> _userChecksums =
+            new Dictionary<int, (long Sequence, string Checksum, int SceneCount, int ActorCount)>();
 
         private ServerConfig _config;
         private RoomStateStore _store;
@@ -126,6 +183,7 @@ namespace FlaxCollaborate.Server
                     _users.Clear();
                     _clients.Clear();
                     _locks.Clear();
+                    _userChecksums.Clear();
                     _lastCheckpointRequestTickMs = Environment.TickCount64;
 
                     _listener = new TcpListener(bindIp, config.Port);
@@ -166,6 +224,7 @@ namespace FlaxCollaborate.Server
                 _clients.Clear();
                 _users.Clear();
                 _locks.Clear();
+                _userChecksums.Clear();
                 ctsToCancel = _cts;
                 _cts = null;
                 listenerToStop = _listener;
@@ -281,7 +340,8 @@ namespace FlaxCollaborate.Server
             {
                 SenderId = 0,
                 IsInitialSeed = false,
-                Reason = reason ?? "Checkpoint"
+                Reason = reason ?? "Checkpoint",
+                TargetSequence = _store != null ? _store.CurrentSequence : 0
             });
 
             string name = GetUserName(target.UserId);
@@ -292,6 +352,8 @@ namespace FlaxCollaborate.Server
         public void ResetState()
         {
             _store?.ResetAll();
+            lock (_stateLock)
+                _userChecksums.Clear();
             EmitLog("Room state reset on disk (snapshot, journal, scripts cleared).");
         }
 
@@ -363,11 +425,11 @@ namespace FlaxCollaborate.Server
                 }
 
                 string username = string.IsNullOrWhiteSpace(req.Username) ? $"User{_nextUserId}" : req.Username.Trim();
-                int assignedId;
-                CollaboratorInfo newUser;
-                List<UserInfoDto> existingUsersDto;
-                List<EditLockStatePacket> existingLockPackets;
-                bool hasState;
+                int assignedId = 0;
+                CollaboratorInfo newUser = null;
+                List<UserInfoDto> existingUsersDto = null;
+                List<EditLockStatePacket> existingLockPackets = null;
+                bool duplicateName = false;
 
                 lock (_stateLock)
                 {
@@ -377,36 +439,40 @@ namespace FlaxCollaborate.Server
                         return;
                     }
 
-                    bool duplicateName = _users.Values.Any(u => string.Equals(u.Name, username, StringComparison.OrdinalIgnoreCase));
-                    if (duplicateName)
+                    duplicateName = _users.Values.Any(u => string.Equals(u.Name, username, StringComparison.OrdinalIgnoreCase));
+                    if (!duplicateName)
                     {
-                        _ = SendHandshakeRejectAsync(stream, $"Username '{username}' is already connected.", ct);
-                        tcp.Close();
-                        return;
+                        assignedId = _nextUserId++;
+                        newUser = new CollaboratorInfo
+                        {
+                            Id = assignedId,
+                            Name = username,
+                            Color = req.Color,
+                            IsHost = false,
+                            Status = UserActivityStatus.Editing,
+                            TargetPosition = req.Position,
+                            CurrentPosition = req.Position,
+                            TargetOrientation = req.Orientation,
+                            CurrentOrientation = req.Orientation
+                        };
+
+                        conn = new ClientConnection(assignedId, tcp, stream);
+                        _users[assignedId] = newUser;
+                        _clients[assignedId] = conn;
+
+                        existingUsersDto = _users.Values.Select(u => u.ToDto()).ToList();
+                        existingLockPackets = BuildLockPacketsLocked();
                     }
-
-                    assignedId = _nextUserId++;
-                    newUser = new CollaboratorInfo
-                    {
-                        Id = assignedId,
-                        Name = username,
-                        Color = req.Color,
-                        IsHost = false,
-                        Status = UserActivityStatus.Editing,
-                        TargetPosition = req.Position,
-                        CurrentPosition = req.Position,
-                        TargetOrientation = req.Orientation,
-                        CurrentOrientation = req.Orientation
-                    };
-
-                    conn = new ClientConnection(assignedId, tcp, stream);
-                    _users[assignedId] = newUser;
-                    _clients[assignedId] = conn;
-
-                    existingUsersDto = _users.Values.Select(u => u.ToDto()).ToList();
-                    existingLockPackets = BuildLockPacketsLocked();
-                    hasState = _store.HasSceneSnapshot;
                 }
+
+                if (duplicateName)
+                {
+                    await SendHandshakeRejectAsync(stream, $"Username '{username}' is already connected.", ct).ConfigureAwait(false);
+                    tcp.Close();
+                    return;
+                }
+
+                bool hasState = _store.HasSceneSnapshot;
 
                 // 1. HandshakeResponse
                 await SendDirectAsync(conn, new HandshakeResponsePacket
@@ -438,12 +504,22 @@ namespace FlaxCollaborate.Server
                 }, excludeUserId: assignedId);
 
                 // 4. Scene/Script catch-up or initial seed request
+                long maxJournalSeq = 0;
                 if (hasState)
                 {
-                    _store.GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out List<byte[]> journalFrames);
+                    _store.GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out long snapshotSeq, out List<byte[]> journalFrames);
+                    maxJournalSeq = snapshotSeq;
+                    if (journalFrames.Count > 0)
+                    {
+                        long lastFrameSeq = PacketFraming.ReadFrameSequence(journalFrames[journalFrames.Count - 1]);
+                        if (lastFrameSeq > maxJournalSeq)
+                            maxJournalSeq = lastFrameSeq;
+                    }
+
                     await SendDirectAsync(conn, new SceneSnapshotPacket
                     {
                         SenderId = 0,
+                        Sequence = snapshotSeq,
                         Scenes = scenes,
                         IsResync = false
                     }, ct).ConfigureAwait(false);
@@ -464,6 +540,8 @@ namespace FlaxCollaborate.Server
                         Reason = "Server room is empty"
                     }, ct).ConfigureAwait(false);
                 }
+
+                await DrainPendingBroadcastsAndMarkReadyAsync(conn, maxJournalSeq, ct).ConfigureAwait(false);
 
                 EmitLog($"User '{username}' (#{assignedId}) joined from {tcp.Client.RemoteEndPoint}.");
                 await ClientReadLoopAsync(conn, ct).ConfigureAwait(false);
@@ -548,38 +626,105 @@ namespace FlaxCollaborate.Server
 
                 case ResyncRequestPacket:
                 {
-                    _store.GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out List<byte[]> journalFrames);
-                    SendToClient(client, new SceneSnapshotPacket
-                    {
-                        SenderId = 0,
-                        Scenes = scenes,
-                        IsResync = true
-                    });
-                    for (int i = 0; i < journalFrames.Count; i++)
-                        SendRawFrame(client, journalFrames[i]);
+                    lock (_stateLock)
+                        _userChecksums.Remove(client.UserId);
 
-                    ScriptManifestPacket manifest = _store.BuildScriptManifest(ResolveActiveEditors);
-                    manifest.SenderId = 0;
-                    SendToClient(client, manifest);
+                    lock (client.DeliveryLock)
+                        client.ReadyForBroadcast = false;
+
+                    try
+                    {
+                        _store.GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out long snapshotSeq, out List<byte[]> journalFrames);
+                        long maxJournalSeq = snapshotSeq;
+                        if (journalFrames.Count > 0)
+                        {
+                            long lastFrameSeq = PacketFraming.ReadFrameSequence(journalFrames[journalFrames.Count - 1]);
+                            if (lastFrameSeq > maxJournalSeq)
+                                maxJournalSeq = lastFrameSeq;
+                        }
+
+                        byte[] snapshotFrame = PacketFraming.EncodeFrame(new SceneSnapshotPacket
+                        {
+                            SenderId = 0,
+                            Sequence = snapshotSeq,
+                            Scenes = scenes,
+                            IsResync = true
+                        });
+
+                        ScriptManifestPacket manifest = _store.BuildScriptManifest(ResolveActiveEditors);
+                        manifest.SenderId = 0;
+                        byte[] manifestFrame = PacketFraming.EncodeFrame(manifest);
+
+                        lock (client.DeliveryLock)
+                        {
+                            client.EnqueueFrame(snapshotFrame);
+                            for (int i = 0; i < journalFrames.Count; i++)
+                                client.EnqueueFrame(journalFrames[i]);
+                            client.EnqueueFrame(manifestFrame);
+
+                            while (client.PendingBroadcasts.Count > 0)
+                            {
+                                byte[] pending = client.PendingBroadcasts.Dequeue();
+                                long seq = PacketFraming.ReadFrameSequence(pending);
+                                if (seq > 0 && seq <= maxJournalSeq)
+                                    continue;
+                                client.EnqueueFrame(pending);
+                            }
+
+                            client.ReadyForBroadcast = true;
+                        }
+                    }
+                    catch
+                    {
+                        lock (client.DeliveryLock)
+                            client.ReadyForBroadcast = true;
+                        throw;
+                    }
                     break;
                 }
 
                 case SceneSnapshotUploadPacket upload:
                 {
                     string uploaderName = GetUserName(client.UserId);
-                    _store.SaveSnapshotAndClearJournal(upload.Scenes, uploaderName);
-                    EmitLog($"Saved scene snapshot ({upload.Scenes?.Count ?? 0} scenes) from '{uploaderName}' (ResetRoom={upload.ResetRoom}).");
-
-                    if (upload.ResetRoom)
+                    if (upload.ResetRoom || !_store.HasSceneSnapshot)
                     {
-                        _store.GetSnapshotAndJournal(out List<SceneEntryDto> savedScenes, out _);
-                        Broadcast(new SceneSnapshotPacket
+                        long seq = _store.SaveSnapshotAndResetJournal(upload.Scenes, uploaderName);
+                        lock (_stateLock)
+                            _userChecksums.Clear();
+
+                        EmitLog($"Saved scene snapshot ({upload.Scenes?.Count ?? 0} scenes) from '{uploaderName}' (ResetRoom={upload.ResetRoom}, seq={seq}).");
+
+                        if (upload.ResetRoom)
                         {
-                            SenderId = 0,
-                            Scenes = savedScenes,
-                            IsResync = true
-                        }, excludeUserId: client.UserId);
+                            _store.GetSnapshotAndJournal(out List<SceneEntryDto> savedScenes, out long savedSeq, out _);
+                            Broadcast(new SceneSnapshotPacket
+                            {
+                                SenderId = 0,
+                                Sequence = savedSeq,
+                                Scenes = savedScenes,
+                                IsResync = true
+                            }, excludeUserId: client.UserId);
+
+                            SendToClient(client, new SyncHealthPacket
+                            {
+                                SenderId = 0,
+                                InSync = true,
+                                Summary = "Room reset",
+                                ExpectedSequence = seq
+                            });
+                        }
                     }
+                    else
+                    {
+                        _store.CompactSnapshotAtSequence(upload.Scenes, upload.BaseSequence, uploaderName);
+                        EmitLog($"Compacted scene snapshot ({upload.Scenes?.Count ?? 0} scenes) at baseSeq={upload.BaseSequence} from '{uploaderName}'.");
+                    }
+                    break;
+                }
+
+                case SceneChecksumPacket cs:
+                {
+                    HandleSceneChecksum(client, cs);
                     break;
                 }
 
@@ -706,28 +851,17 @@ namespace FlaxCollaborate.Server
 
                 case ActorTransformPacket transform:
                 {
-                    byte[] rawFrame = PacketFraming.EncodeFrame(transform);
                     if (transform.IsFinal)
-                        _store.AppendJournalFrame(rawFrame);
-                    BroadcastRawFrame(rawFrame, excludeUserId: client.UserId);
+                        AppendAndBroadcastSequencedPacket(transform, client.UserId);
+                    else
+                        BroadcastRawFrame(PacketFraming.EncodeFrame(transform), excludeUserId: client.UserId);
                     break;
                 }
 
-                case ActorSpawnedPacket:
-                case ActorDeletedPacket:
-                case ActorParentChangedPacket:
-                case ActorOrderChangedPacket:
-                case ActorNameChangedPacket:
-                case ActorActiveChangedPacket:
-                case ActorPropertiesPacket:
-                case ScriptAddedPacket:
-                case ScriptRemovedPacket:
-                case ScriptPropertiesPacket:
-                case ActorPrefabLinkPacket:
+                default:
                 {
-                    byte[] rawFrame = PacketFraming.EncodeFrame(packet);
-                    _store.AppendJournalFrame(rawFrame);
-                    BroadcastRawFrame(rawFrame, excludeUserId: client.UserId);
+                    if (IsJournaledScenePacket(packet))
+                        AppendAndBroadcastSequencedPacket(packet, client.UserId);
                     break;
                 }
             }
@@ -915,7 +1049,8 @@ namespace FlaxCollaborate.Server
             {
                 SenderId = 0,
                 IsInitialSeed = false,
-                Reason = "Periodic checkpoint"
+                Reason = "Periodic checkpoint",
+                TargetSequence = _store.CurrentSequence
             });
             EmitLog($"Requested periodic checkpoint from '{GetUserName(target.UserId)}' (#{target.UserId}) [journal={journalCount}].");
         }
@@ -958,6 +1093,7 @@ namespace FlaxCollaborate.Server
             lock (_stateLock)
             {
                 removed = _clients.Remove(client.UserId);
+                _userChecksums.Remove(client.UserId);
                 if (_users.TryGetValue(client.UserId, out CollaboratorInfo user))
                 {
                     removedName = user.Name;
@@ -1087,6 +1223,168 @@ namespace FlaxCollaborate.Server
             SendRawFrame(client, frame);
         }
 
+        private static bool IsJournaledScenePacket(Packet packet)
+        {
+            if (packet == null)
+                return false;
+
+            switch (packet.Id)
+            {
+                case PacketId.ActorSpawned:
+                case PacketId.ActorDeleted:
+                case PacketId.ActorParentChanged:
+                case PacketId.ActorOrderChanged:
+                case PacketId.ActorNameChanged:
+                case PacketId.ActorActiveChanged:
+                case PacketId.ActorProperties:
+                case PacketId.ScriptAdded:
+                case PacketId.ScriptRemoved:
+                case PacketId.ScriptProperties:
+                case PacketId.ActorPrefabLink:
+                case PacketId.SceneLifecycle:
+                    return true;
+                case PacketId.ActorTransform:
+                    return ((ActorTransformPacket)packet).IsFinal;
+                default:
+                    return false;
+            }
+        }
+
+        private void HandleSceneChecksum(ClientConnection client, SceneChecksumPacket cs)
+        {
+            long currentSeq = _store.CurrentSequence;
+            string clientHash = cs.ChecksumSha256 ?? string.Empty;
+
+            List<KeyValuePair<int, (long Sequence, string Checksum, int SceneCount, int ActorCount)>> snapshot;
+            Dictionary<int, ClientConnection> clientsSnapshot;
+            lock (_stateLock)
+            {
+                _userChecksums[client.UserId] = (cs.Sequence, clientHash, cs.SceneCount, cs.ActorCount);
+                snapshot = _userChecksums.ToList();
+                clientsSnapshot = new Dictionary<int, ClientConnection>(_clients);
+            }
+
+            var seqCounts = new Dictionary<long, int>();
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                long seq = snapshot[i].Value.Sequence;
+                seqCounts[seq] = seqCounts.TryGetValue(seq, out int count) ? count + 1 : 1;
+            }
+
+            long evalSeq = -1;
+            if (seqCounts.TryGetValue(currentSeq, out int curCount) && curCount >= 2)
+            {
+                evalSeq = currentSeq;
+            }
+            else
+            {
+                foreach (KeyValuePair<long, int> kvp in seqCounts)
+                {
+                    if (kvp.Value >= 2 && kvp.Key > evalSeq)
+                        evalSeq = kvp.Key;
+                }
+            }
+
+            if (evalSeq >= 0)
+            {
+                var reportsAtSeq = snapshot
+                    .Where(kvp => kvp.Value.Sequence == evalSeq)
+                    .ToList();
+
+                string majorityHash = reportsAtSeq
+                    .GroupBy(kvp => kvp.Value.Checksum, StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(g => g.Count())
+                    .ThenBy(g => g.Min(x => x.Key))
+                    .First()
+                    .Key;
+
+                bool allMatch = reportsAtSeq.All(kvp => string.Equals(kvp.Value.Checksum, majorityHash, StringComparison.OrdinalIgnoreCase));
+                if (allMatch)
+                {
+                    Broadcast(new SyncHealthPacket
+                    {
+                        SenderId = 0,
+                        InSync = true,
+                        Summary = "In Sync",
+                        ExpectedSequence = evalSeq,
+                        ExpectedChecksum = majorityHash
+                    });
+                }
+                else
+                {
+                    for (int i = 0; i < reportsAtSeq.Count; i++)
+                    {
+                        int uid = reportsAtSeq[i].Key;
+                        string hash = reportsAtSeq[i].Value.Checksum;
+                        if (!clientsSnapshot.TryGetValue(uid, out ClientConnection target))
+                            continue;
+
+                        bool inSync = string.Equals(hash, majorityHash, StringComparison.OrdinalIgnoreCase);
+                        SendToClient(target, new SyncHealthPacket
+                        {
+                            SenderId = 0,
+                            InSync = inSync,
+                            Summary = inSync ? "In Sync" : "Scene drift detected — click Resync",
+                            ExpectedSequence = evalSeq,
+                            ExpectedChecksum = majorityHash
+                        });
+
+                        if (!inSync)
+                            EmitLog($"[SyncHealth] Scene drift detected for user '{GetUserName(uid)}' (#{uid}) at seq {evalSeq} (expected {majorityHash}, got {hash}).");
+                    }
+                }
+            }
+            else if (cs.Sequence == currentSeq)
+            {
+                SendToClient(client, new SyncHealthPacket
+                {
+                    SenderId = 0,
+                    InSync = true,
+                    Summary = "In Sync",
+                    ExpectedSequence = cs.Sequence,
+                    ExpectedChecksum = clientHash
+                });
+            }
+        }
+
+        private static async Task DrainPendingBroadcastsAndMarkReadyAsync(ClientConnection conn, long maxJournalSeq, CancellationToken ct)
+        {
+            if (Volatile.Read(ref conn.DisposedFlag) != 0)
+                return;
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(conn.Cts.Token, ct);
+            await conn.WriteLock.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
+            {
+                List<byte[]> toSend = null;
+                lock (conn.DeliveryLock)
+                {
+                    while (conn.PendingBroadcasts.Count > 0)
+                    {
+                        byte[] pending = conn.PendingBroadcasts.Dequeue();
+                        long seq = PacketFraming.ReadFrameSequence(pending);
+                        if (seq > 0 && seq <= maxJournalSeq)
+                            continue;
+                        toSend ??= new List<byte[]>();
+                        toSend.Add(pending);
+                    }
+                    conn.ReadyForBroadcast = true;
+                }
+
+                if (toSend != null && Volatile.Read(ref conn.DisposedFlag) == 0)
+                {
+                    for (int i = 0; i < toSend.Count; i++)
+                        await PacketFraming.WriteFrameAsync(conn.Stream, toSend[i], linked.Token).ConfigureAwait(false);
+                }
+
+                conn.StartSendLoop(ct);
+            }
+            finally
+            {
+                conn.WriteLock.Release();
+            }
+        }
+
         private void SendRawFrame(ClientConnection client, byte[] frame)
         {
             if (client == null || frame == null || Volatile.Read(ref client.DisposedFlag) != 0)
@@ -1096,17 +1394,32 @@ namespace FlaxCollaborate.Server
             lock (_stateLock)
                 ct = _cts != null ? _cts.Token : CancellationToken.None;
 
-            _ = Task.Run(async () =>
+            DeliverFrame(client, frame, ct);
+        }
+
+        private void AppendAndBroadcastSequencedPacket(Packet packet, int excludeUserId)
+        {
+            lock (_broadcastSeqLock)
             {
-                try
+                _store.AppendSequencedPacket(packet, out byte[] rawFrame);
+                BroadcastRawFrame(rawFrame, excludeUserId: excludeUserId);
+            }
+        }
+
+        private void DeliverFrame(ClientConnection client, byte[] frame, CancellationToken ct)
+        {
+            if (client == null || frame == null || Volatile.Read(ref client.DisposedFlag) != 0)
+                return;
+
+            lock (client.DeliveryLock)
+            {
+                if (!client.ReadyForBroadcast)
                 {
-                    await client.SendFrameAsync(frame, ct).ConfigureAwait(false);
+                    client.PendingBroadcasts.Enqueue(frame);
+                    return;
                 }
-                catch
-                {
-                    // Read loop will handle disconnect.
-                }
-            });
+                client.EnqueueFrame(frame);
+            }
         }
 
         private void Broadcast(Packet packet, int excludeUserId = 0)
@@ -1130,18 +1443,7 @@ namespace FlaxCollaborate.Server
             }
 
             foreach (ClientConnection client in targets)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await client.SendFrameAsync(frame, ct).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
-                });
-            }
+                DeliverFrame(client, frame, ct);
         }
 
         private static async Task SendDirectAsync(ClientConnection client, Packet packet, CancellationToken ct)

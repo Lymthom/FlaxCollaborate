@@ -4,7 +4,7 @@ namespace FlaxCollaborate.Protocol
 {
     public static class ProtocolConstants
     {
-        public const int ProtocolVersion = 3;
+        public const int ProtocolVersion = 4;
         public const int MaxPacketBytes = 64 * 1024 * 1024;
     }
 

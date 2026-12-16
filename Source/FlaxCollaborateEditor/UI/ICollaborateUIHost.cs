@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
 using FlaxCollaborate.Presence;
@@ -32,6 +33,15 @@ namespace FlaxCollaborate.UI
         /// <summary>Gets a value indicating whether the local editor is connected to a dedicated headless server.</summary>
         bool IsConnectedToDedicatedServer { get; }
 
+        /// <summary>Gets the list of missing local asset IDs referenced by loaded scenes.</summary>
+        IReadOnlyList<Guid> MissingAssets { get; }
+
+        /// <summary>Gets a value indicating whether the client is currently attempting to reconnect.</summary>
+        bool IsReconnecting { get; }
+
+        /// <summary>Gets the current 1-based reconnect attempt number, or 0 when not reconnecting.</summary>
+        int ReconnectAttempt { get; }
+
         /// <summary>Starts hosting a new collaboration session with the specified configuration.</summary>
         Task<(bool ok, string error)> StartHostAsync(SessionConfig config);
 
@@ -52,5 +62,8 @@ namespace FlaxCollaborate.UI
 
         /// <summary>Opens or focuses the Team Create editor window.</summary>
         void OpenCollaborateWindow();
+
+        /// <summary>Re-scans loaded scenes for missing local asset references.</summary>
+        void RecheckMissingAssets();
     }
 }

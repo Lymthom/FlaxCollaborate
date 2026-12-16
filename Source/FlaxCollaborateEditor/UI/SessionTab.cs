@@ -14,6 +14,10 @@ namespace FlaxCollaborate.UI
     /// </summary>
     public sealed class SessionTab : Tab
     {
+        private static readonly Color GreenColor = new Color(0.45f, 0.9f, 0.5f, 1.0f);
+        private static readonly Color AmberColor = new Color(1.0f, 0.78f, 0.3f, 1.0f);
+        private static readonly Color RedColor = new Color(1.0f, 0.45f, 0.45f, 1.0f);
+
         private readonly ICollaborateUIHost _host;
 
         private readonly VerticalPanel _connectPanel;
@@ -25,15 +29,21 @@ namespace FlaxCollaborate.UI
         private readonly Button _hostButton;
         private readonly Button _joinButton;
         private readonly Label _statusLabel;
+        private readonly Button _cancelReconnectButton;
 
         private readonly VerticalPanel _activePanel;
         private readonly Label _summaryLabel;
+        private readonly Label _syncHealthLabel;
+        private readonly HorizontalPanel _missingAssetsPanel;
+        private readonly Label _missingAssetsLabel;
+        private readonly Button _recheckAssetsButton;
         private readonly Button _resyncButton;
         private readonly Button _saveButton;
         private readonly Button _resetServerButton;
         private readonly Button _disconnectButton;
 
         private bool _isConnecting;
+        private bool _wasReconnecting;
 
         /// <summary>
         /// Initializes a new <see cref="SessionTab"/>.
@@ -151,6 +161,17 @@ namespace FlaxCollaborate.UI
                 Parent = root
             };
 
+            _cancelReconnectButton = new Button
+            {
+                Text = "Disconnect",
+                Width = 120,
+                Height = 26,
+                TextColor = RedColor,
+                Visible = false,
+                Parent = root
+            };
+            _cancelReconnectButton.Clicked += () => _host.Disconnect();
+
             // Active session controls
             _activePanel = new VerticalPanel
             {
@@ -170,6 +191,48 @@ namespace FlaxCollaborate.UI
                 Wrapping = TextWrapping.WrapWords,
                 Parent = _activePanel
             };
+
+            _syncHealthLabel = new Label
+            {
+                Text = "Sync: Checking...",
+                Pivot = Float2.Zero,
+                AutoHeight = true,
+                Wrapping = TextWrapping.WrapWords,
+                TextColor = Style.Current.ForegroundGrey,
+                Parent = _activePanel
+            };
+
+            _missingAssetsPanel = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
+                Spacing = 8,
+                Visible = false,
+                Parent = _activePanel
+            };
+
+            _missingAssetsLabel = new Label
+            {
+                Text = string.Empty,
+                Width = 280,
+                Height = 24,
+                HorizontalAlignment = TextAlignment.Near,
+                VerticalAlignment = TextAlignment.Center,
+                TextColor = AmberColor,
+                Parent = _missingAssetsPanel
+            };
+
+            _recheckAssetsButton = new Button
+            {
+                Text = "Recheck",
+                Width = 80,
+                Height = 24,
+                Parent = _missingAssetsPanel
+            };
+            _recheckAssetsButton.Clicked += () => _host.RecheckMissingAssets();
 
             var activeActions = new HorizontalPanel
             {
@@ -231,13 +294,38 @@ namespace FlaxCollaborate.UI
         public void Refresh()
         {
             var connected = _host.IsConnected && _host.Session != null;
+            var reconnecting = !connected && _host.IsReconnecting;
 
             _connectPanel.Visible = !connected;
+            _connectPanel.Enabled = !reconnecting;
             _activePanel.Visible = connected;
 
-            var canInteract = !_isConnecting && !connected;
+            var canInteract = !_isConnecting && !connected && !reconnecting;
             _hostButton.Enabled = canInteract;
             _joinButton.Enabled = canInteract;
+            _cancelReconnectButton.Visible = reconnecting;
+
+            if (reconnecting)
+            {
+                _wasReconnecting = true;
+                _statusLabel.TextColor = AmberColor;
+                _statusLabel.Text = $"Connection lost — reconnecting (attempt {_host.ReconnectAttempt}/5)...";
+                return;
+            }
+
+            if (_wasReconnecting)
+            {
+                _wasReconnecting = false;
+                if (connected)
+                {
+                    _statusLabel.Text = string.Empty;
+                }
+                else
+                {
+                    _statusLabel.TextColor = Style.Current.ForegroundGrey;
+                    _statusLabel.Text = "Disconnected.";
+                }
+            }
 
             if (!connected)
                 return;
@@ -265,6 +353,29 @@ namespace FlaxCollaborate.UI
                 _summaryLabel.Text = $"Connected to {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
                 _saveButton.Text = "Save All Scenes";
                 _saveButton.TooltipText = "Request the host to save all open scenes";
+            }
+
+            if (session.IsInSync == true)
+            {
+                _syncHealthLabel.Text = "Sync: In Sync";
+                _syncHealthLabel.TextColor = GreenColor;
+            }
+            else if (session.IsInSync == false)
+            {
+                _syncHealthLabel.Text = "Sync: Drift detected — click Resync";
+                _syncHealthLabel.TextColor = AmberColor;
+            }
+            else
+            {
+                _syncHealthLabel.Text = "Sync: Checking...";
+                _syncHealthLabel.TextColor = Style.Current.ForegroundGrey;
+            }
+
+            int missingCount = _host.MissingAssets?.Count ?? 0;
+            _missingAssetsPanel.Visible = missingCount > 0;
+            if (missingCount > 0)
+            {
+                _missingAssetsLabel.Text = $"Missing {missingCount} local asset(s) — run git pull";
             }
 
             _resyncButton.Visible = !_host.IsHosting;

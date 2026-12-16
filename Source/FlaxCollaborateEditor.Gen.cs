@@ -16,5 +16,5 @@ using System.Runtime.CompilerServices;
 [assembly: Guid("8a078ebf-1ef8-d27d-f81e-7dd205150000")]
 [assembly: AssemblyVersion("2.0")]
 [assembly: AssemblyFileVersion("2.0")]
-[assembly: AssemblyInformationalVersion("2.0+master+3e055a8cab6ee15fc970f24d743b2e02ebdf0f0a")]
+[assembly: AssemblyInformationalVersion("2.0+master+b97e7f1249af8a1259104ace952cb1da955106a3")]
 [assembly: DisableRuntimeMarshalling]

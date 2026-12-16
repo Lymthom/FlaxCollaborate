@@ -12,6 +12,7 @@ namespace FlaxCollaborate.Protocol
     {
         public abstract PacketId Id { get; }
         public int SenderId { get; set; }
+        public long Sequence { get; set; }
 
         public abstract void Write(BinaryWriter bw);
         public abstract void Read(BinaryReader br);
@@ -60,6 +61,9 @@ namespace FlaxCollaborate.Protocol
             { PacketId.ActorPrefabLink, () => new ActorPrefabLinkPacket() },
             { PacketId.ServerSeedRequest, () => new ServerSeedRequestPacket() },
             { PacketId.SceneSnapshotUpload, () => new SceneSnapshotUploadPacket() },
+            { PacketId.SceneChecksum, () => new SceneChecksumPacket() },
+            { PacketId.SyncHealth, () => new SyncHealthPacket() },
+            { PacketId.SceneLifecycle, () => new SceneLifecyclePacket() },
 
             // Script Drafts
             { PacketId.ScriptManifest, () => new ScriptManifestPacket() },
@@ -99,7 +103,7 @@ namespace FlaxCollaborate.Protocol
                 bodyBytes = bodyStream.ToArray();
             }
 
-            int payloadLength = 2 + 4 + bodyBytes.Length;
+            int payloadLength = 2 + 4 + 8 + bodyBytes.Length;
             if (payloadLength > ProtocolConstants.MaxPacketBytes)
                 throw new InvalidDataException($"Encoded packet length {payloadLength} exceeds MaxPacketBytes ({ProtocolConstants.MaxPacketBytes}).");
 
@@ -107,8 +111,17 @@ namespace FlaxCollaborate.Protocol
             BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), payloadLength);
             BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4, 2), (ushort)packet.Id);
             BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(6, 4), packet.SenderId);
-            Buffer.BlockCopy(bodyBytes, 0, frame, 10, bodyBytes.Length);
+            BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(10, 8), packet.Sequence);
+            Buffer.BlockCopy(bodyBytes, 0, frame, 18, bodyBytes.Length);
             return frame;
+        }
+
+        public static long ReadFrameSequence(byte[] frame)
+        {
+            if (frame == null || frame.Length < 18)
+                return 0;
+
+            return BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(10, 8));
         }
 
         public static async Task WriteFrameAsync(Stream stream, byte[] frame, CancellationToken ct)
@@ -133,7 +146,7 @@ namespace FlaxCollaborate.Protocol
                 return null;
 
             int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(lengthBuffer);
-            if (payloadLength < 6 || payloadLength > ProtocolConstants.MaxPacketBytes)
+            if (payloadLength < 14 || payloadLength > ProtocolConstants.MaxPacketBytes)
                 throw new InvalidDataException($"Invalid packet payload length: {payloadLength}.");
 
             byte[] payload = new byte[payloadLength];
@@ -141,11 +154,13 @@ namespace FlaxCollaborate.Protocol
 
             ushort rawId = BinaryPrimitives.ReadUInt16LittleEndian(payload.AsSpan(0, 2));
             int senderId = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(2, 4));
+            long sequence = BinaryPrimitives.ReadInt64LittleEndian(payload.AsSpan(6, 8));
 
             Packet packet = PacketRegistry.Create((PacketId)rawId);
             packet.SenderId = senderId;
+            packet.Sequence = sequence;
 
-            using (var ms = new MemoryStream(payload, 6, payloadLength - 6, writable: false))
+            using (var ms = new MemoryStream(payload, 14, payloadLength - 14, writable: false))
             using (var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false))
             {
                 packet.Read(br);

@@ -19,6 +19,14 @@ namespace FlaxCollaborate.Server
             public string SeededBy { get; set; } = string.Empty;
             public int SnapshotCount { get; set; }
             public int JournalCount { get; set; }
+            public long SnapshotSequence { get; set; }
+            public long CurrentSequence { get; set; }
+        }
+
+        private sealed class JournalEntry
+        {
+            public long Sequence;
+            public byte[] Frame;
         }
 
         private sealed class SnapshotSceneManifestEntry
@@ -55,9 +63,11 @@ namespace FlaxCollaborate.Server
         private readonly string _scriptsFilesDirWithSep;
 
         private readonly List<SceneEntryDto> _scenes = new List<SceneEntryDto>();
-        private readonly List<byte[]> _journalFrames = new List<byte[]>();
+        private readonly List<JournalEntry> _journalEntries = new List<JournalEntry>();
         private readonly Dictionary<string, ScriptManifestEntry> _scripts = new Dictionary<string, ScriptManifestEntry>(StringComparer.OrdinalIgnoreCase);
         private RoomMetaData _meta = new RoomMetaData();
+        private long _snapshotSequence;
+        private long _currentSequence;
 
         public RoomStateStore(string dataDir)
         {
@@ -91,7 +101,25 @@ namespace FlaxCollaborate.Server
             get
             {
                 lock (_lock)
-                    return _journalFrames.Count;
+                    return _journalEntries.Count;
+            }
+        }
+
+        public long CurrentSequence
+        {
+            get
+            {
+                lock (_lock)
+                    return _currentSequence;
+            }
+        }
+
+        public long SnapshotSequence
+        {
+            get
+            {
+                lock (_lock)
+                    return _snapshotSequence;
             }
         }
 
@@ -102,9 +130,11 @@ namespace FlaxCollaborate.Server
                 EnsureDirectories();
 
                 _scenes.Clear();
-                _journalFrames.Clear();
+                _journalEntries.Clear();
                 _scripts.Clear();
                 _meta = new RoomMetaData();
+                _snapshotSequence = 0;
+                _currentSequence = 0;
 
                 if (File.Exists(_metaPath))
                 {
@@ -120,6 +150,10 @@ namespace FlaxCollaborate.Server
                         _meta = new RoomMetaData();
                     }
                 }
+
+                bool metaSequenceValid = _meta.SnapshotSequence >= 0 && _meta.CurrentSequence >= _meta.SnapshotSequence;
+                _snapshotSequence = metaSequenceValid ? _meta.SnapshotSequence : 0;
+                _currentSequence = metaSequenceValid ? _meta.CurrentSequence : 0;
 
                 if (File.Exists(_snapshotManifestPath))
                 {
@@ -151,29 +185,84 @@ namespace FlaxCollaborate.Server
 
                 if (File.Exists(_journalPath))
                 {
-                    using (var fs = new FileStream(_journalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    var loadedEntries = new List<JournalEntry>();
+                    bool journalValid = metaSequenceValid;
+                    long prevSeq = 0;
+
+                    if (journalValid)
                     {
-                        byte[] lenBuf = new byte[4];
-                        while (true)
+                        using (var fs = new FileStream(_journalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                         {
-                            int headerRead = ReadExactOrZero(fs, lenBuf, 0, 4);
-                            if (headerRead == 0)
-                                break;
-                            if (headerRead < 4)
-                                break;
+                            byte[] seqBuf = new byte[8];
+                            byte[] lenBuf = new byte[4];
+                            while (true)
+                            {
+                                int seqRead = ReadExactOrZero(fs, seqBuf, 0, 8);
+                                if (seqRead == 0)
+                                    break;
+                                if (seqRead < 8)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
 
-                            int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
-                            if (payloadLength < 6 || payloadLength > ProtocolConstants.MaxPacketBytes)
-                                break;
+                                long entrySeq = BinaryPrimitives.ReadInt64LittleEndian(seqBuf);
+                                if (entrySeq <= 0 || entrySeq <= prevSeq)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
 
-                            byte[] frame = new byte[4 + payloadLength];
-                            Buffer.BlockCopy(lenBuf, 0, frame, 0, 4);
-                            int bodyRead = ReadExactOrZero(fs, frame, 4, payloadLength);
-                            if (bodyRead < payloadLength)
-                                break;
+                                int headerRead = ReadExactOrZero(fs, lenBuf, 0, 4);
+                                if (headerRead < 4)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
 
-                            _journalFrames.Add(frame);
+                                int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+                                if (payloadLength < 14 || payloadLength > ProtocolConstants.MaxPacketBytes)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
+
+                                byte[] frame = new byte[4 + payloadLength];
+                                Buffer.BlockCopy(lenBuf, 0, frame, 0, 4);
+                                int bodyRead = ReadExactOrZero(fs, frame, 4, payloadLength);
+                                if (bodyRead < payloadLength)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
+
+                                if (PacketFraming.ReadFrameSequence(frame) != entrySeq)
+                                {
+                                    journalValid = false;
+                                    break;
+                                }
+
+                                loadedEntries.Add(new JournalEntry { Sequence = entrySeq, Frame = frame });
+                                prevSeq = entrySeq;
+                            }
                         }
+                    }
+
+                    if (journalValid && loadedEntries.Count > 0)
+                    {
+                        if (loadedEntries[0].Sequence <= _snapshotSequence || loadedEntries[loadedEntries.Count - 1].Sequence > _currentSequence)
+                            journalValid = false;
+                    }
+
+                    if (journalValid)
+                    {
+                        _journalEntries.AddRange(loadedEntries);
+                    }
+                    else
+                    {
+                        _journalEntries.Clear();
+                        _currentSequence = _snapshotSequence;
+                        WriteJournalAtomicInternal();
                     }
                 }
 
@@ -200,11 +289,13 @@ namespace FlaxCollaborate.Server
 
                 _meta.ProtocolVersion = ProtocolConstants.ProtocolVersion;
                 _meta.SnapshotCount = _scenes.Count;
-                _meta.JournalCount = _journalFrames.Count;
+                _meta.JournalCount = _journalEntries.Count;
+                _meta.SnapshotSequence = _snapshotSequence;
+                _meta.CurrentSequence = _currentSequence;
             }
         }
 
-        public void GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out List<byte[]> journalFrames)
+        public void GetSnapshotAndJournal(out List<SceneEntryDto> scenes, out long snapshotSequence, out List<byte[]> journalFrames)
         {
             lock (_lock)
             {
@@ -222,72 +313,29 @@ namespace FlaxCollaborate.Server
                     });
                 }
 
-                journalFrames = new List<byte[]>(_journalFrames.Count);
-                for (int i = 0; i < _journalFrames.Count; i++)
+                snapshotSequence = _snapshotSequence;
+                journalFrames = new List<byte[]>(_journalEntries.Count);
+                for (int i = 0; i < _journalEntries.Count; i++)
                 {
-                    journalFrames.Add((byte[])_journalFrames[i].Clone());
+                    JournalEntry entry = _journalEntries[i];
+                    if (entry.Sequence > snapshotSequence)
+                        journalFrames.Add((byte[])entry.Frame.Clone());
                 }
             }
         }
 
-        public void SaveSnapshotAndClearJournal(List<SceneEntryDto> scenes, string seededBy)
+        public long SaveSnapshotAndResetJournal(List<SceneEntryDto> scenes, string seededBy)
         {
             lock (_lock)
             {
                 EnsureDirectories();
+                WriteSnapshotFilesInternal(scenes);
 
-                _scenes.Clear();
-                var manifestEntries = new List<SnapshotSceneManifestEntry>();
-                var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _currentSequence++;
+                _snapshotSequence = _currentSequence;
 
-                if (scenes != null)
-                {
-                    for (int i = 0; i < scenes.Count; i++)
-                    {
-                        SceneEntryDto s = scenes[i];
-                        if (s == null || s.SceneId == Guid.Empty)
-                            continue;
-
-                        byte[] bytes = s.SceneBytes != null ? (byte[])s.SceneBytes.Clone() : Array.Empty<byte>();
-                        string binPath = GetSceneBinPath(s.SceneId);
-                        WriteBytesAtomic(binPath, bytes);
-                        keepFiles.Add(Path.GetFullPath(binPath));
-
-                        _scenes.Add(new SceneEntryDto
-                        {
-                            SceneId = s.SceneId,
-                            Name = s.Name ?? string.Empty,
-                            Path = s.Path ?? string.Empty,
-                            SceneBytes = bytes
-                        });
-
-                        manifestEntries.Add(new SnapshotSceneManifestEntry
-                        {
-                            SceneId = s.SceneId,
-                            Name = s.Name ?? string.Empty,
-                            Path = s.Path ?? string.Empty
-                        });
-                    }
-                }
-
-                if (Directory.Exists(_snapshotDir))
-                {
-                    foreach (string existingBin in Directory.GetFiles(_snapshotDir, "*.scene.bin"))
-                    {
-                        if (!keepFiles.Contains(Path.GetFullPath(existingBin)))
-                        {
-                            try { File.Delete(existingBin); } catch { }
-                        }
-                    }
-                }
-
-                WriteTextAtomic(_snapshotManifestPath, JsonSerializer.Serialize(manifestEntries, JsonOptions));
-
-                _journalFrames.Clear();
-                using (var fs = new FileStream(_journalPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                {
-                    fs.Flush();
-                }
+                _journalEntries.Clear();
+                WriteJournalAtomicInternal();
 
                 _meta.ProtocolVersion = ProtocolConstants.ProtocolVersion;
                 _meta.LastUpdatedUtc = DateTime.UtcNow;
@@ -295,30 +343,73 @@ namespace FlaxCollaborate.Server
                     _meta.SeededBy = seededBy;
                 _meta.SnapshotCount = _scenes.Count;
                 _meta.JournalCount = 0;
+                _meta.SnapshotSequence = _snapshotSequence;
+                _meta.CurrentSequence = _currentSequence;
+                SaveMetaInternal();
+
+                return _snapshotSequence;
+            }
+        }
+
+        public void CompactSnapshotAtSequence(List<SceneEntryDto> scenes, long baseSequence, string seededBy)
+        {
+            lock (_lock)
+            {
+                EnsureDirectories();
+                WriteSnapshotFilesInternal(scenes);
+
+                _snapshotSequence = Math.Clamp(baseSequence, 0, _currentSequence);
+                _journalEntries.RemoveAll(e => e.Sequence <= _snapshotSequence);
+                WriteJournalAtomicInternal();
+
+                _meta.ProtocolVersion = ProtocolConstants.ProtocolVersion;
+                _meta.LastUpdatedUtc = DateTime.UtcNow;
+                if (!string.IsNullOrWhiteSpace(seededBy))
+                    _meta.SeededBy = seededBy;
+                _meta.SnapshotCount = _scenes.Count;
+                _meta.JournalCount = _journalEntries.Count;
+                _meta.SnapshotSequence = _snapshotSequence;
+                _meta.CurrentSequence = _currentSequence;
                 SaveMetaInternal();
             }
         }
 
-        public void AppendJournalFrame(byte[] rawFrame)
+        public long AppendSequencedPacket(Packet packet, out byte[] encodedFrame)
         {
-            if (rawFrame == null || rawFrame.Length < 10)
-                return;
+            if (packet == null)
+                throw new ArgumentNullException(nameof(packet));
 
             lock (_lock)
             {
                 EnsureDirectories();
 
-                _journalFrames.Add((byte[])rawFrame.Clone());
+                _currentSequence++;
+                packet.Sequence = _currentSequence;
+                encodedFrame = PacketFraming.EncodeFrame(packet);
+
+                _journalEntries.Add(new JournalEntry
+                {
+                    Sequence = _currentSequence,
+                    Frame = (byte[])encodedFrame.Clone()
+                });
+
+                byte[] seqBuf = new byte[8];
+                BinaryPrimitives.WriteInt64LittleEndian(seqBuf, _currentSequence);
                 using (var fs = new FileStream(_journalPath, FileMode.Append, FileAccess.Write, FileShare.Read))
                 {
-                    fs.Write(rawFrame, 0, rawFrame.Length);
+                    fs.Write(seqBuf, 0, 8);
+                    fs.Write(encodedFrame, 0, encodedFrame.Length);
                     fs.Flush();
                 }
 
                 _meta.ProtocolVersion = ProtocolConstants.ProtocolVersion;
                 _meta.LastUpdatedUtc = DateTime.UtcNow;
-                _meta.JournalCount = _journalFrames.Count;
+                _meta.SnapshotSequence = _snapshotSequence;
+                _meta.CurrentSequence = _currentSequence;
+                _meta.JournalCount = _journalEntries.Count;
                 SaveMetaInternal();
+
+                return _currentSequence;
             }
         }
 
@@ -378,27 +469,32 @@ namespace FlaxCollaborate.Server
 
         public ScriptManifestPacket BuildScriptManifest(Func<string, string[]> activeEditorsResolver)
         {
+            List<ScriptFileEntryDto> entries;
             lock (_lock)
             {
-                var packet = new ScriptManifestPacket();
-                foreach (ScriptManifestEntry entry in _scripts.Values.OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase))
-                {
-                    string[] editors = activeEditorsResolver != null
-                        ? (activeEditorsResolver(entry.RelativePath) ?? Array.Empty<string>())
-                        : Array.Empty<string>();
-
-                    packet.Files.Add(new ScriptFileEntryDto
+                entries = _scripts.Values
+                    .OrderBy(e => e.RelativePath, StringComparer.OrdinalIgnoreCase)
+                    .Select(entry => new ScriptFileEntryDto
                     {
                         RelativePath = entry.RelativePath,
                         Sha256 = entry.Sha256,
                         Revision = entry.Revision,
                         ByteLength = entry.ByteLength,
                         LastAuthor = entry.LastAuthor,
-                        ActiveEditors = editors
-                    });
-                }
-                return packet;
+                        ActiveEditors = Array.Empty<string>()
+                    })
+                    .ToList();
             }
+
+            var packet = new ScriptManifestPacket();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ScriptFileEntryDto dto = entries[i];
+                if (activeEditorsResolver != null)
+                    dto.ActiveEditors = activeEditorsResolver(dto.RelativePath) ?? Array.Empty<string>();
+                packet.Files.Add(dto);
+            }
+            return packet;
         }
 
         public bool TryCommitScript(
@@ -535,15 +631,19 @@ namespace FlaxCollaborate.Server
             lock (_lock)
             {
                 _scenes.Clear();
-                _journalFrames.Clear();
+                _journalEntries.Clear();
                 _scripts.Clear();
+                _snapshotSequence = 0;
+                _currentSequence = 0;
                 _meta = new RoomMetaData
                 {
                     ProtocolVersion = ProtocolConstants.ProtocolVersion,
                     LastUpdatedUtc = DateTime.UtcNow,
                     SeededBy = string.Empty,
                     SnapshotCount = 0,
-                    JournalCount = 0
+                    JournalCount = 0,
+                    SnapshotSequence = 0,
+                    CurrentSequence = 0
                 };
 
                 if (Directory.Exists(_snapshotDir))
@@ -570,8 +670,80 @@ namespace FlaxCollaborate.Server
         {
             lock (_lock)
             {
-                return (_scenes.Count, _journalFrames.Count, _scripts.Count, _meta.SeededBy ?? string.Empty, _meta.LastUpdatedUtc);
+                return (_scenes.Count, _journalEntries.Count, _scripts.Count, _meta.SeededBy ?? string.Empty, _meta.LastUpdatedUtc);
             }
+        }
+
+        private void WriteSnapshotFilesInternal(List<SceneEntryDto> scenes)
+        {
+            _scenes.Clear();
+            var manifestEntries = new List<SnapshotSceneManifestEntry>();
+            var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (scenes != null)
+            {
+                for (int i = 0; i < scenes.Count; i++)
+                {
+                    SceneEntryDto s = scenes[i];
+                    if (s == null || s.SceneId == Guid.Empty)
+                        continue;
+
+                    byte[] bytes = s.SceneBytes != null ? (byte[])s.SceneBytes.Clone() : Array.Empty<byte>();
+                    string binPath = GetSceneBinPath(s.SceneId);
+                    WriteBytesAtomic(binPath, bytes);
+                    keepFiles.Add(Path.GetFullPath(binPath));
+
+                    _scenes.Add(new SceneEntryDto
+                    {
+                        SceneId = s.SceneId,
+                        Name = s.Name ?? string.Empty,
+                        Path = s.Path ?? string.Empty,
+                        SceneBytes = bytes
+                    });
+
+                    manifestEntries.Add(new SnapshotSceneManifestEntry
+                    {
+                        SceneId = s.SceneId,
+                        Name = s.Name ?? string.Empty,
+                        Path = s.Path ?? string.Empty
+                    });
+                }
+            }
+
+            if (Directory.Exists(_snapshotDir))
+            {
+                foreach (string existingBin in Directory.GetFiles(_snapshotDir, "*.scene.bin"))
+                {
+                    if (!keepFiles.Contains(Path.GetFullPath(existingBin)))
+                    {
+                        try { File.Delete(existingBin); } catch { }
+                    }
+                }
+            }
+
+            WriteTextAtomic(_snapshotManifestPath, JsonSerializer.Serialize(manifestEntries, JsonOptions));
+        }
+
+        private void WriteJournalAtomicInternal()
+        {
+            string dir = Path.GetDirectoryName(_journalPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            string tmpPath = _journalPath + ".tmp";
+            byte[] seqBuf = new byte[8];
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                for (int i = 0; i < _journalEntries.Count; i++)
+                {
+                    JournalEntry entry = _journalEntries[i];
+                    BinaryPrimitives.WriteInt64LittleEndian(seqBuf, entry.Sequence);
+                    fs.Write(seqBuf, 0, 8);
+                    fs.Write(entry.Frame, 0, entry.Frame.Length);
+                }
+                fs.Flush();
+            }
+            File.Move(tmpPath, _journalPath, overwrite: true);
         }
 
         private void EnsureDirectories()

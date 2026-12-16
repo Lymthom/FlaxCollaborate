@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
 using FlaxCollaborate.Presence;
@@ -20,6 +21,9 @@ namespace FlaxCollaborate
     {
         private const string ReconnectDataKey = "FlaxCollaborate.Reconnect";
         private const float StatusRefreshIntervalSeconds = 1.0f;
+        private const float ChecksumIntervalSeconds = 12.0f;
+        private const float MissingAssetScanDebounceSeconds = 1.0f;
+        private static readonly int[] ReconnectBackoffSeconds = { 2, 4, 8, 15, 15 };
 
         private readonly Dictionary<int, PeerSelectionOutline> _peerOutlines = new Dictionary<int, PeerSelectionOutline>();
 
@@ -38,6 +42,15 @@ namespace FlaxCollaborate
         private ContextMenuButton _menuButton;
 
         private float _statusRefreshTimer;
+        private float _checksumTimer;
+        private float _missingAssetScanTimer;
+        private bool _pendingMissingAssetScan;
+        private IReadOnlyList<Guid> _missingAssets = Array.Empty<Guid>();
+
+        private bool _manualDisconnect;
+        private CancellationTokenSource _reconnectCts;
+        private bool _isReconnecting;
+        private int _reconnectAttempt;
         private bool _isDisposing;
 
         /// <summary>Gets the active plugin instance.</summary>
@@ -63,6 +76,15 @@ namespace FlaxCollaborate
 
         /// <inheritdoc />
         public bool IsConnectedToDedicatedServer => _session != null && _session.IsRunning && _session.IsDedicatedServer;
+
+        /// <inheritdoc />
+        public IReadOnlyList<Guid> MissingAssets => _missingAssets;
+
+        /// <inheritdoc />
+        public bool IsReconnecting => _isReconnecting;
+
+        /// <inheritdoc />
+        public int ReconnectAttempt => _reconnectAttempt;
 
         /// <summary>Initializes plugin metadata.</summary>
         public CollaboratePlugin()
@@ -98,6 +120,7 @@ namespace FlaxCollaborate
             _presenceOverlay.Attach();
 
             _sceneSync = new SceneSyncController();
+            _sceneSync.SceneMutatedRemotely += OnSceneMutatedRemotely;
             _drafts = new ScriptDraftManager();
             _drafts.DraftsChanged += OnDraftsChanged;
 
@@ -115,9 +138,15 @@ namespace FlaxCollaborate
         public override void DeinitializeEditor()
         {
             _isDisposing = true;
+            CancelReconnect();
 
             Scripting.Update -= OnUpdate;
             ScriptsBuilder.ScriptsReloadBegin -= OnScriptsReloadBegin;
+
+            if (_sceneSync != null)
+            {
+                _sceneSync.SceneMutatedRemotely -= OnSceneMutatedRemotely;
+            }
 
             TearDownSession(saveReconnectState: false);
 
@@ -185,11 +214,19 @@ namespace FlaxCollaborate
         }
 
         /// <inheritdoc />
+        public void RecheckMissingAssets()
+        {
+            RunMissingAssetScan();
+        }
+
+        /// <inheritdoc />
         public async Task<(bool ok, string error)> StartHostAsync(SessionConfig config)
         {
             if (config == null)
                 return (false, "Invalid configuration.");
 
+            CancelReconnect();
+            _manualDisconnect = false;
             TearDownSession(saveReconnectState: false);
             _lastConfig = CloneConfig(config);
 
@@ -238,6 +275,13 @@ namespace FlaxCollaborate
             if (config == null)
                 return (false, "Invalid configuration.");
 
+            CancelReconnect();
+            _manualDisconnect = false;
+            return await JoinCoreAsync(config);
+        }
+
+        private async Task<(bool ok, string error)> JoinCoreAsync(SessionConfig config)
+        {
             TearDownSession(saveReconnectState: false);
             _lastConfig = CloneConfig(config);
 
@@ -263,6 +307,8 @@ namespace FlaxCollaborate
         /// <inheritdoc />
         public void Disconnect()
         {
+            _manualDisconnect = true;
+            CancelReconnect();
             TearDownSession(saveReconnectState: false);
             _window?.RefreshAll();
             _statusBar?.Refresh();
@@ -334,10 +380,34 @@ namespace FlaxCollaborate
                 _statusRefreshTimer = 0.0f;
                 _statusBar?.Refresh();
             }
+
+            if (_pendingMissingAssetScan)
+            {
+                _missingAssetScanTimer += dt;
+                if (_missingAssetScanTimer >= MissingAssetScanDebounceSeconds)
+                {
+                    RunMissingAssetScan();
+                }
+            }
+
+            if (_session != null && _session.IsRunning && _sceneSync != null && _sceneSync.IsLocalIdleForChecksum)
+            {
+                _checksumTimer += dt;
+                if (_checksumTimer >= ChecksumIntervalSeconds)
+                {
+                    _checksumTimer = 0.0f;
+                    SendSceneChecksum();
+                }
+            }
+            else
+            {
+                _checksumTimer = 0.0f;
+            }
         }
 
         private void OnScriptsReloadBegin()
         {
+            CancelReconnect();
             TearDownSession(saveReconnectState: true);
         }
 
@@ -407,6 +477,11 @@ namespace FlaxCollaborate
             _sceneSync?.Detach();
             _drafts?.Detach();
 
+            _checksumTimer = 0.0f;
+            _pendingMissingAssetScan = false;
+            _missingAssetScanTimer = 0.0f;
+            _missingAssets = Array.Empty<Guid>();
+
             if (_session != null)
             {
                 var old = _session;
@@ -423,6 +498,7 @@ namespace FlaxCollaborate
             session.PacketReceived += OnPacketReceived;
             session.UsersChanged += OnUsersChanged;
             session.LocksChanged += OnLocksChanged;
+            session.SyncHealthChanged += OnSyncHealthChanged;
             session.Disconnected += OnSessionDisconnected;
             session.LogMessage += OnSessionLogMessage;
             session.Feed.FeedUpdated += OnFeedUpdated;
@@ -433,6 +509,7 @@ namespace FlaxCollaborate
             session.PacketReceived -= OnPacketReceived;
             session.UsersChanged -= OnUsersChanged;
             session.LocksChanged -= OnLocksChanged;
+            session.SyncHealthChanged -= OnSyncHealthChanged;
             session.Disconnected -= OnSessionDisconnected;
             session.LogMessage -= OnSessionLogMessage;
             session.Feed.FeedUpdated -= OnFeedUpdated;
@@ -528,15 +605,200 @@ namespace FlaxCollaborate
             _window?.RefreshDrafts();
         }
 
+        private void OnSyncHealthChanged()
+        {
+            _window?.RefreshSessionState();
+            _statusBar?.Refresh();
+        }
+
+        private void OnSceneMutatedRemotely()
+        {
+            _pendingMissingAssetScan = true;
+            _missingAssetScanTimer = 0.0f;
+        }
+
+        private void RunMissingAssetScan()
+        {
+            _pendingMissingAssetScan = false;
+            _missingAssetScanTimer = 0.0f;
+            try
+            {
+                var missing = MissingAssetScanner.FindMissingAssetReferences();
+                _missingAssets = (IReadOnlyList<Guid>)missing ?? Array.Empty<Guid>();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[FlaxCollaborate] Missing asset scan failed: {ex.Message}");
+            }
+            _window?.RefreshSessionState();
+        }
+
+        private void SendSceneChecksum()
+        {
+            if (_session == null || !_session.IsRunning)
+                return;
+
+            try
+            {
+                var (checksum, sceneCount, actorCount) = SceneChecksumCalculator.ComputeLoadedScenesChecksum();
+                _session.SendPacket(new SceneChecksumPacket
+                {
+                    Sequence = _session.LastAppliedSequence,
+                    ChecksumSha256 = checksum,
+                    SceneCount = sceneCount,
+                    ActorCount = actorCount
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[FlaxCollaborate] Failed to compute/send scene checksum: {ex.Message}");
+            }
+        }
+
         private void OnSessionDisconnected(string reason)
         {
             if (_isDisposing)
                 return;
 
+            var oldClient = _session;
+            bool shouldReconnect = !_manualDisconnect &&
+                                   oldClient is CollaborateClient c &&
+                                   !c.WasKickedOrRejected &&
+                                   _lastConfig != null;
+
             Editor.Instance.UI.AddStatusMessage($"Team Create disconnected: {reason}");
             TearDownSession(saveReconnectState: false);
+
+            if (shouldReconnect && !_isReconnecting)
+            {
+                _reconnectCts = new CancellationTokenSource();
+                _ = ReconnectLoopAsync(CloneConfig(_lastConfig), _reconnectCts.Token);
+            }
+
             _window?.RefreshAll();
             _statusBar?.Refresh();
+        }
+
+        private void CancelReconnect()
+        {
+            if (_reconnectCts != null)
+            {
+                try
+                {
+                    _reconnectCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                _reconnectCts.Dispose();
+                _reconnectCts = null;
+            }
+            _isReconnecting = false;
+            _reconnectAttempt = 0;
+        }
+
+        private async Task ReconnectLoopAsync(SessionConfig config, CancellationToken ct)
+        {
+            _isReconnecting = true;
+            _reconnectAttempt = 0;
+
+            try
+            {
+                for (int i = 0; i < ReconnectBackoffSeconds.Length; i++)
+                {
+                    if (ct.IsCancellationRequested || _isDisposing)
+                        break;
+
+                    _reconnectAttempt = i + 1;
+                    DispatchToMainThread(() =>
+                    {
+                        if (_isDisposing)
+                            return;
+                        _window?.RefreshSessionState();
+                        _statusBar?.Refresh();
+                    });
+
+                    int delaySeconds = ReconnectBackoffSeconds[i];
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    if (ct.IsCancellationRequested || _isDisposing)
+                        break;
+
+                    var (ok, error) = await RunOnMainThreadAsync(() => JoinCoreAsync(config), ct);
+                    if (ok)
+                    {
+                        int attempt = _reconnectAttempt;
+                        DispatchToMainThread(() =>
+                        {
+                            if (!_isDisposing)
+                                Editor.Instance.UI.AddStatusMessage($"Team Create reconnected on attempt {attempt}.");
+                        });
+                        return;
+                    }
+
+                    Debug.LogWarning($"[FlaxCollaborate] Reconnect attempt {_reconnectAttempt}/{ReconnectBackoffSeconds.Length} failed: {error}");
+                }
+
+                if (!ct.IsCancellationRequested && !_isDisposing)
+                {
+                    DispatchToMainThread(() =>
+                    {
+                        if (!_isDisposing)
+                            Editor.Instance.UI.AddStatusMessage($"Team Create failed to reconnect after {ReconnectBackoffSeconds.Length} attempts.");
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled by user or plugin teardown.
+            }
+            finally
+            {
+                _isReconnecting = false;
+                _reconnectAttempt = 0;
+                DispatchToMainThread(() =>
+                {
+                    if (_isDisposing)
+                        return;
+                    _window?.RefreshAll();
+                    _statusBar?.Refresh();
+                });
+            }
+        }
+
+        private static Task<T> RunOnMainThreadAsync<T>(Func<Task<T>> func, CancellationToken ct)
+        {
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            DispatchToMainThread(async () =>
+            {
+                try
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        tcs.TrySetCanceled(ct);
+                        return;
+                    }
+                    var result = await func();
+                    tcs.TrySetResult(result);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+                finally
+                {
+                    reg.Dispose();
+                }
+            });
+            return tcs.Task;
         }
 
         private void OnSessionLogMessage(string message)

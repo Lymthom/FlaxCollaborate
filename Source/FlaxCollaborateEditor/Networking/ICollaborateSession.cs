@@ -13,9 +13,13 @@ namespace FlaxCollaborate.Networking
         bool IsHost { get; }
         bool IsDedicatedServer { get; }
         bool ServerHasState { get; }
+        bool IsCatchingUp { get; }
         CollaboratorInfo LocalUser { get; }
         SessionConfig Config { get; }
         int LocalPingMs { get; }
+        long LastAppliedSequence { get; }
+        bool? IsInSync { get; }
+        string SyncHealthSummary { get; }
         SessionFeedStore Feed { get; }
 
         IReadOnlyList<CollaboratorInfo> GetUsersSnapshot();
@@ -34,5 +38,6 @@ namespace FlaxCollaborate.Networking
         event Action LocksChanged;
         event Action<string> Disconnected;
         event Action<string> LogMessage;
+        event Action SyncHealthChanged;
     }
 }
