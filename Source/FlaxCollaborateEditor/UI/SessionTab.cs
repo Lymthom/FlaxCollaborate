@@ -1,0 +1,317 @@
+using System;
+using System.Threading.Tasks;
+using FlaxCollaborate.Networking;
+using FlaxCollaborate.Sync;
+using FlaxEditor.GUI.Input;
+using FlaxEditor.GUI.Tabs;
+using FlaxEngine;
+using FlaxEngine.GUI;
+
+namespace FlaxCollaborate.UI
+{
+    /// <summary>
+    /// Tab for configuring connection settings, hosting or joining a session, and managing active session actions.
+    /// </summary>
+    public sealed class SessionTab : Tab
+    {
+        private readonly ICollaborateUIHost _host;
+
+        private readonly VerticalPanel _connectPanel;
+        private readonly TextBox _usernameBox;
+        private readonly ColorValueBox _colorBox;
+        private readonly TextBox _hostIpBox;
+        private readonly IntValueBox _portBox;
+        private readonly TextBox _passwordBox;
+        private readonly Button _hostButton;
+        private readonly Button _joinButton;
+        private readonly Label _statusLabel;
+
+        private readonly VerticalPanel _activePanel;
+        private readonly Label _summaryLabel;
+        private readonly Button _resyncButton;
+        private readonly Button _saveButton;
+        private readonly Button _disconnectButton;
+
+        private bool _isConnecting;
+
+        /// <summary>
+        /// Initializes a new <see cref="SessionTab"/>.
+        /// </summary>
+        public SessionTab(ICollaborateUIHost host)
+            : base("Session")
+        {
+            _host = host ?? throw new ArgumentNullException(nameof(host));
+
+            var scrollPanel = new Panel(ScrollBars.Vertical)
+            {
+                AnchorPreset = AnchorPresets.StretchAll,
+                Offsets = Margin.Zero,
+                Parent = this
+            };
+
+            var root = new VerticalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Offsets = new Margin(8, 8, 8, 8),
+                AutoSize = true,
+                Spacing = 8,
+                Parent = scrollPanel
+            };
+
+            var lastConfig = _host.LastConfig;
+
+            // Connection form
+            _connectPanel = new VerticalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                AutoSize = true,
+                Spacing = 6,
+                Parent = root
+            };
+
+            _usernameBox = new TextBox
+            {
+                Text = lastConfig?.Username ?? Environment.UserName,
+                WatermarkText = "Enter username",
+                Height = 22
+            };
+            AddLabeledRow(_connectPanel, "Username", _usernameBox);
+
+            _colorBox = new ColorValueBox
+            {
+                Value = lastConfig != null ? FlaxSerializationBridge.ToFlaxColor(lastConfig.Color) : new Color(0.25f, 0.65f, 1.0f, 1.0f),
+                Height = 22
+            };
+            AddLabeledRow(_connectPanel, "Color", _colorBox);
+
+            _hostIpBox = new TextBox
+            {
+                Text = lastConfig != null && !string.IsNullOrEmpty(lastConfig.Host) ? lastConfig.Host : "127.0.0.1",
+                WatermarkText = "127.0.0.1",
+                Height = 22
+            };
+            AddLabeledRow(_connectPanel, "Host IP", _hostIpBox);
+
+            _portBox = new IntValueBox(lastConfig != null && lastConfig.Port > 0 ? lastConfig.Port : 25874, 0, 0, 120, 1, 65535)
+            {
+                Height = 22
+            };
+            AddLabeledRow(_connectPanel, "Port", _portBox);
+
+            _passwordBox = new TextBox
+            {
+                Text = lastConfig?.Password ?? string.Empty,
+                WatermarkText = "Optional",
+                ObfuscateText = true,
+                Height = 22
+            };
+            AddLabeledRow(_connectPanel, "Password", _passwordBox);
+
+            var actionRow = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                AutoSize = true,
+                Spacing = 8,
+                Margin = new Margin(0, 0, 4, 0),
+                Parent = _connectPanel
+            };
+
+            _hostButton = new Button
+            {
+                Text = "Host Session",
+                Width = 130,
+                Height = 26,
+                Parent = actionRow
+            };
+            _hostButton.Clicked += () => _ = ConnectAsync(isHost: true);
+
+            _joinButton = new Button
+            {
+                Text = "Join Session",
+                Width = 130,
+                Height = 26,
+                Parent = actionRow
+            };
+            _joinButton.Clicked += () => _ = ConnectAsync(isHost: false);
+
+            _statusLabel = new Label
+            {
+                Text = string.Empty,
+                AutoHeight = true,
+                Wrapping = TextWrapping.WrapWords,
+                TextColor = Style.Current.ForegroundGrey,
+                Parent = root
+            };
+
+            // Active session controls
+            _activePanel = new VerticalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                AutoSize = true,
+                Spacing = 6,
+                Visible = false,
+                Parent = root
+            };
+
+            _summaryLabel = new Label
+            {
+                Text = string.Empty,
+                AutoHeight = true,
+                Wrapping = TextWrapping.WrapWords,
+                Parent = _activePanel
+            };
+
+            var activeActions = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                AutoSize = true,
+                Spacing = 8,
+                Parent = _activePanel
+            };
+
+            _resyncButton = new Button
+            {
+                Text = "Resync Scene from Host",
+                Width = 165,
+                Height = 26,
+                TooltipText = "Discard local scene divergence and request a full snapshot from the host",
+                Parent = activeActions
+            };
+            _resyncButton.Clicked += () => _host.RequestResync();
+
+            _saveButton = new Button
+            {
+                Text = "Save All Scenes",
+                Width = 120,
+                Height = 26,
+                Parent = activeActions
+            };
+            _saveButton.Clicked += () => _host.RequestSave();
+
+            _disconnectButton = new Button
+            {
+                Text = "Disconnect",
+                Width = 100,
+                Height = 26,
+                TextColor = new Color(1.0f, 0.45f, 0.45f, 1.0f),
+                Parent = activeActions
+            };
+            _disconnectButton.Clicked += () => _host.Disconnect();
+
+            Refresh();
+        }
+
+        /// <summary>
+        /// Refreshes the visibility and state of connection and active session controls.
+        /// </summary>
+        public void Refresh()
+        {
+            var connected = _host.IsConnected && _host.Session != null;
+
+            _connectPanel.Visible = !connected;
+            _activePanel.Visible = connected;
+
+            var canInteract = !_isConnecting && !connected;
+            _hostButton.Enabled = canInteract;
+            _joinButton.Enabled = canInteract;
+
+            if (!connected)
+                return;
+
+            var session = _host.Session;
+            var config = _host.LastConfig;
+            var hostIp = config != null && !string.IsNullOrEmpty(config.Host) ? config.Host : "127.0.0.1";
+            var port = config?.Port ?? _portBox.Value;
+            var userCount = session.GetUsersSnapshot().Count;
+
+            _summaryLabel.Text = _host.IsHosting
+                ? $"Hosting session on port {port} | {userCount} collaborator(s) online"
+                : $"Connected to {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
+
+            _resyncButton.Visible = !_host.IsHosting;
+        }
+
+        private SessionConfig BuildConfig()
+        {
+            var username = string.IsNullOrWhiteSpace(_usernameBox.Text)
+                ? Environment.UserName
+                : _usernameBox.Text.Trim();
+
+            var hostIp = string.IsNullOrWhiteSpace(_hostIpBox.Text)
+                ? "127.0.0.1"
+                : _hostIpBox.Text.Trim();
+
+            return new SessionConfig
+            {
+                Username = username,
+                Color = FlaxSerializationBridge.ToNet(_colorBox.Value),
+                Host = hostIp,
+                Port = Mathf.Clamp(_portBox.Value, 1, 65535),
+                Password = _passwordBox.Text ?? string.Empty
+            };
+        }
+
+        private async Task ConnectAsync(bool isHost)
+        {
+            if (_isConnecting || _host.IsConnected)
+                return;
+
+            _isConnecting = true;
+            _hostButton.Enabled = false;
+            _joinButton.Enabled = false;
+            _statusLabel.TextColor = Style.Current.ForegroundGrey;
+            _statusLabel.Text = isHost ? "Starting host..." : "Connecting to host...";
+
+            try
+            {
+                var config = BuildConfig();
+                var result = isHost
+                    ? await _host.StartHostAsync(config)
+                    : await _host.JoinAsync(config);
+
+                if (!result.ok)
+                {
+                    _statusLabel.TextColor = new Color(1.0f, 0.45f, 0.45f, 1.0f);
+                    _statusLabel.Text = string.IsNullOrEmpty(result.error) ? "Connection failed." : result.error;
+                }
+                else
+                {
+                    _statusLabel.Text = string.Empty;
+                }
+            }
+            catch (Exception ex)
+            {
+                _statusLabel.TextColor = new Color(1.0f, 0.45f, 0.45f, 1.0f);
+                _statusLabel.Text = ex.Message;
+            }
+            finally
+            {
+                _isConnecting = false;
+                Refresh();
+            }
+        }
+
+        private static void AddLabeledRow(VerticalPanel parent, string labelText, Control inputControl)
+        {
+            var row = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                AutoSize = true,
+                Spacing = 8,
+                Parent = parent
+            };
+
+            var label = new Label
+            {
+                Text = labelText,
+                Width = 85,
+                Height = 22,
+                VerticalAlignment = TextAlignment.Center,
+                Parent = row
+            };
+
+            inputControl.Width = 210;
+            inputControl.Parent = row;
+        }
+    }
+}

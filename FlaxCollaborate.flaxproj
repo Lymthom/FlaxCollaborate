@@ -1,26 +1,27 @@
 {
 	"Name": "FlaxCollaborate",
-	"Version": "1.0",
-	"Company": "My Company",
+	"Version": "2.0",
+	"Company": "FlaxCollaborate",
 	"Copyright": "",
-	"GameTarget": "GameTarget",
-	"EditorTarget": "GameEditorTarget",
+	"GameTarget": "FlaxCollaborateTarget",
+	"EditorTarget": "FlaxCollaborateEditorTarget",
 	"References": [
 		{
 			"Name": "$(EnginePath)/Flax.flaxproj"
 		}
 	],
+	"DefaultScene": "5382fb9f43a4852500576aae4a074247",
 	"DefaultSceneSpawn": {
 		"Position": {
 			"X": 0.0,
-			"Y": 0.0,
-			"Z": 0.0
+			"Y": 150.0,
+			"Z": -300.0
 		},
 		"Direction": {
 			"X": 0.0,
-			"Y": 0.0,
+			"Y": -0.25,
 			"Z": 1.0
 		}
 	},
-	"MinEngineVersion": "0.0.6194"
+	"MinEngineVersion": "1.13"
 }
