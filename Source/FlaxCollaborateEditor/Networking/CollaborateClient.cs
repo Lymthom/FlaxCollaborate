@@ -571,6 +571,8 @@ namespace FlaxCollaborate.Networking
                         {
                             user.TargetPosition = cam.Position;
                             user.TargetOrientation = cam.Orientation;
+                            user.CurrentPosition = cam.Position;
+                            user.CurrentOrientation = cam.Orientation;
                         }
                     }
                     DispatchEvent(() => PacketReceived?.Invoke(cam, cam.SenderId));

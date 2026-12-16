@@ -33,9 +33,15 @@ namespace FlaxCollaborate.Sync
 
         private readonly Dictionary<Actor, Transform> _lockedDragRevertTransforms = new Dictionary<Actor, Transform>();
         private readonly List<Guid> _acquiredDragLocks = new List<Guid>();
+        private readonly List<MissingAssetRecord> _trackedMissingAssets = new List<MissingAssetRecord>();
         private long _lastTransformBroadcastMs;
 
         private TransformGizmo _hookedGizmo;
+
+        /// <summary>
+        /// Gets the missing local asset references recorded from incoming remote packets.
+        /// </summary>
+        public List<MissingAssetRecord> TrackedMissingAssets => _trackedMissingAssets;
 
         /// <summary>
         /// Gets a value indicating whether remote scene changes are currently being applied.
@@ -132,6 +138,7 @@ namespace FlaxCollaborate.Sync
             _playModeBacklog.Clear();
             _lockedDragRevertTransforms.Clear();
             _acquiredDragLocks.Clear();
+            _trackedMissingAssets.Clear();
             _session = null;
         }
 
@@ -893,7 +900,10 @@ namespace FlaxCollaborate.Sync
                     promptIfUnsaved: !snapshot.IsResync,
                     setApplyingRemote: applying => _isApplyingRemote = applying);
                 if (applied)
+                {
+                    MissingAssetScanner.RecordFromRemotePacket(snapshot, _trackedMissingAssets);
                     SceneMutatedRemotely?.Invoke();
+                }
                 return;
             }
 
@@ -963,7 +973,10 @@ namespace FlaxCollaborate.Sync
             }
 
             if (mutated)
+            {
+                MissingAssetScanner.RecordFromRemotePacket(packet, _trackedMissingAssets);
                 SceneMutatedRemotely?.Invoke();
+            }
         }
 
         private static bool IsScenePacket(Packet packet)

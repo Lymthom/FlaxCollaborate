@@ -16,8 +16,8 @@ namespace FlaxCollaborate.Networking
         public UserActivityStatus Status { get; set; }
         public NetVec3 TargetPosition { get; set; }
         public NetVec3 CurrentPosition { get; set; }
-        public NetQuat TargetOrientation { get; set; }
-        public NetQuat CurrentOrientation { get; set; }
+        public NetQuat TargetOrientation { get; set; } = new NetQuat(0f, 0f, 0f, 1f);
+        public NetQuat CurrentOrientation { get; set; } = new NetQuat(0f, 0f, 0f, 1f);
         public List<Guid> Selection { get; set; } = new List<Guid>();
         public HashSet<string> EditingScripts { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public int LastPingMs { get; set; }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
 using FlaxCollaborate.Sync;
@@ -376,6 +377,25 @@ namespace FlaxCollaborate.UI
             if (missingCount > 0)
             {
                 _missingAssetsLabel.Text = $"Missing {missingCount} local asset(s) — run git pull";
+                var details = _host.MissingAssetDetails;
+                if (details != null && details.Count > 0)
+                {
+                    int maxShown = Math.Min(details.Count, 15);
+                    var lines = new List<string>(maxShown + 1);
+                    for (int i = 0; i < maxShown; i++)
+                        lines.Add(details[i]);
+                    if (details.Count > maxShown)
+                        lines.Add($"...and {details.Count - maxShown} more (see Output Log)");
+                    _missingAssetsLabel.TooltipText = string.Join("\n", lines);
+                }
+                else
+                {
+                    _missingAssetsLabel.TooltipText = string.Empty;
+                }
+            }
+            else
+            {
+                _missingAssetsLabel.TooltipText = string.Empty;
             }
 
             _resyncButton.Visible = !_host.IsHosting;

@@ -34,6 +34,7 @@ namespace FlaxCollaborate.Presence
         private const float PositionEpsilonSq = 0.0001f;
         private const float RotationDotThreshold = 0.99999f;
         private const float InterpolationSpeed = 15.0f;
+        private static readonly Quaternion CameraModelRotationOffset = Quaternion.RotationY(-90.0f * Mathf.DegreesToRadians);
 
         private sealed class PeerCameraState
         {
@@ -117,6 +118,10 @@ namespace FlaxCollaborate.Presence
             if (!_peers.TryGetValue(userId, out var state))
                 return;
 
+            if (rotation.LengthSquared < 0.0001f)
+                return;
+
+            rotation.Normalize();
             state.TargetPosition = position;
             state.TargetRotation = rotation;
 
@@ -196,7 +201,7 @@ namespace FlaxCollaborate.Presence
         /// <summary>
         /// Advances remote camera interpolation and checks for throttled local camera movement.
         /// </summary>
-        public void Update(float dt)
+        public void Update(float dt, bool sendLocalPose = true)
         {
             if (dt > 0.0f)
             {
@@ -208,12 +213,74 @@ namespace FlaxCollaborate.Presence
                         continue;
 
                     state.CurrentPosition = Vector3.Lerp(state.CurrentPosition, state.TargetPosition, t);
-                    state.CurrentRotation = Quaternion.Slerp(state.CurrentRotation, state.TargetRotation, t);
+                    state.CurrentRotation = SlerpSafe(state.CurrentRotation, state.TargetRotation, t);
                     UpdateWorldMatrix(state);
                 }
             }
 
-            UpdateLocalCameraBroadcast(dt);
+            if (sendLocalPose)
+                UpdateLocalCameraBroadcast(dt);
+        }
+
+        /// <summary>
+        /// Resets local camera broadcast tracking so the next connected frame emits the current pose.
+        /// </summary>
+        public void ResetLocalPoseBroadcast()
+        {
+            _hasSentInitialPose = false;
+            _timeSinceLastSend = SendIntervalSeconds;
+        }
+
+        internal static Quaternion SlerpSafe(Quaternion start, Quaternion end, float t)
+        {
+            bool startValid = start.LengthSquared >= 0.0001f;
+            bool endValid = end.LengthSquared >= 0.0001f;
+            if (!startValid && !endValid)
+                return Quaternion.Identity;
+            if (!startValid)
+            {
+                end.Normalize();
+                return end;
+            }
+            if (!endValid)
+            {
+                start.Normalize();
+                return start;
+            }
+
+            start.Normalize();
+            end.Normalize();
+
+            float dot = Quaternion.Dot(start, end);
+            if (dot < 0.0f)
+            {
+                end = new Quaternion(-end.X, -end.Y, -end.Z, -end.W);
+                dot = -dot;
+            }
+
+            t = Mathf.Clamp(t, 0.0f, 1.0f);
+            if (dot > 0.9999f)
+            {
+                var nlerp = new Quaternion(
+                    start.X + t * (end.X - start.X),
+                    start.Y + t * (end.Y - start.Y),
+                    start.Z + t * (end.Z - start.Z),
+                    start.W + t * (end.W - start.W));
+                nlerp.Normalize();
+                return nlerp;
+            }
+
+            float theta = Mathf.Acos(Mathf.Clamp(dot, 0.0f, 1.0f));
+            float sinTheta = Mathf.Sin(theta);
+            float w0 = Mathf.Sin((1.0f - t) * theta) / sinTheta;
+            float w1 = Mathf.Sin(t * theta) / sinTheta;
+            var result = new Quaternion(
+                w0 * start.X + w1 * end.X,
+                w0 * start.Y + w1 * end.Y,
+                w0 * start.Z + w1 * end.Z,
+                w0 * start.W + w1 * end.W);
+            result.Normalize();
+            return result;
         }
 
         /// <summary>
@@ -279,7 +346,13 @@ namespace FlaxCollaborate.Presence
         {
             Float3 scale = Float3.One;
             Float3 pos = state.CurrentPosition;
-            Matrix.Transformation(ref scale, ref state.CurrentRotation, ref pos, out state.WorldMatrix);
+            Quaternion rot = state.CurrentRotation;
+            if (rot.LengthSquared < 0.0001f)
+                rot = Quaternion.Identity;
+            else
+                rot.Normalize();
+            Quaternion renderRot = rot * CameraModelRotationOffset;
+            Matrix.Transformation(ref scale, ref renderRot, ref pos, out state.WorldMatrix);
         }
 
         private void OnCollectDrawCalls(ref RenderContext renderContext)

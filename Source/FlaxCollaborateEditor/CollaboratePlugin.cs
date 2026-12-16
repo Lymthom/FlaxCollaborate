@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using FlaxCollaborate.Networking;
@@ -46,6 +47,7 @@ namespace FlaxCollaborate
         private float _missingAssetScanTimer;
         private bool _pendingMissingAssetScan;
         private IReadOnlyList<Guid> _missingAssets = Array.Empty<Guid>();
+        private IReadOnlyList<string> _missingAssetDetails = Array.Empty<string>();
 
         private bool _manualDisconnect;
         private CancellationTokenSource _reconnectCts;
@@ -79,6 +81,9 @@ namespace FlaxCollaborate
 
         /// <inheritdoc />
         public IReadOnlyList<Guid> MissingAssets => _missingAssets;
+
+        /// <inheritdoc />
+        public IReadOnlyList<string> MissingAssetDetails => _missingAssetDetails;
 
         /// <inheritdoc />
         public bool IsReconnecting => _isReconnecting;
@@ -264,6 +269,7 @@ namespace FlaxCollaborate
             _sceneSync.Attach(server);
             _drafts.Attach(server);
             SyncPeerVisuals();
+            _cameraRenderer?.ResetLocalPoseBroadcast();
             _window?.RefreshAll();
             _statusBar?.Refresh();
             return (true, null);
@@ -299,6 +305,7 @@ namespace FlaxCollaborate
             _sceneSync.Attach(client);
             _drafts.Attach(client);
             SyncPeerVisuals();
+            _cameraRenderer?.ResetLocalPoseBroadcast();
             _window?.RefreshAll();
             _statusBar?.Refresh();
             return (true, null);
@@ -371,7 +378,7 @@ namespace FlaxCollaborate
         private void OnUpdate()
         {
             float dt = Time.UnscaledDeltaTime;
-            _cameraRenderer?.Update(dt);
+            _cameraRenderer?.Update(dt, sendLocalPose: IsConnected);
             _cameraFollow?.Update(dt);
 
             _statusRefreshTimer += dt;
@@ -481,6 +488,8 @@ namespace FlaxCollaborate
             _pendingMissingAssetScan = false;
             _missingAssetScanTimer = 0.0f;
             _missingAssets = Array.Empty<Guid>();
+            _missingAssetDetails = Array.Empty<string>();
+            _sceneSync?.TrackedMissingAssets.Clear();
 
             if (_session != null)
             {
@@ -623,8 +632,22 @@ namespace FlaxCollaborate
             _missingAssetScanTimer = 0.0f;
             try
             {
-                var missing = MissingAssetScanner.FindMissingAssetReferences();
-                _missingAssets = (IReadOnlyList<Guid>)missing ?? Array.Empty<Guid>();
+                MissingAssetScanner.CollectMissingAssets(
+                    _sceneSync?.TrackedMissingAssets,
+                    out List<Guid> missing,
+                    out List<string> details);
+
+                bool changed = !_missingAssets.SequenceEqual(missing);
+                _missingAssets = missing;
+                _missingAssetDetails = details;
+
+                if (changed && missing.Count > 0)
+                {
+                    int previewCount = Math.Min(details.Count, 10);
+                    string preview = string.Join(", ", details.Take(previewCount));
+                    string suffix = details.Count > previewCount ? $" (+{details.Count - previewCount} more)" : string.Empty;
+                    Debug.LogWarning($"[FlaxCollaborate] Missing {missing.Count} local asset(s) (run git pull): {preview}{suffix}");
+                }
             }
             catch (Exception ex)
             {

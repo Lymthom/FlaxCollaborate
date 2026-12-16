@@ -95,7 +95,7 @@ namespace FlaxCollaborate.Presence
 
             float t = dt > 0.0f ? Mathf.Clamp(dt * FollowLerpSpeed, 0.0f, 1.0f) : 1.0f;
             viewport.ViewPosition = Vector3.Lerp(viewport.ViewPosition, targetPos, t);
-            viewport.ViewOrientation = Quaternion.Slerp(viewport.ViewOrientation, targetRot, t);
+            viewport.ViewOrientation = PeerCameraRenderer.SlerpSafe(viewport.ViewOrientation, targetRot, t);
         }
 
         private static bool IsLocalUserInteracting(FlaxEditor.Viewport.EditorViewport viewport)

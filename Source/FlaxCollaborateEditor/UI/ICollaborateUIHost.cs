@@ -36,6 +36,9 @@ namespace FlaxCollaborate.UI
         /// <summary>Gets the list of missing local asset IDs referenced by loaded scenes.</summary>
         IReadOnlyList<Guid> MissingAssets { get; }
 
+        /// <summary>Gets human-readable details for missing local asset references.</summary>
+        IReadOnlyList<string> MissingAssetDetails { get; }
+
         /// <summary>Gets a value indicating whether the client is currently attempting to reconnect.</summary>
         bool IsReconnecting { get; }
 
