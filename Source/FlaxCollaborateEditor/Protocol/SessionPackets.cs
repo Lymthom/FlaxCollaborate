@@ -47,6 +47,8 @@ namespace FlaxCollaborate.Protocol
         public int ProtocolVersion { get; set; }
         public bool IsDedicatedServer { get; set; }
         public bool ServerHasState { get; set; }
+        public string GitBranch { get; set; }
+        public string GitCommitSha { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -57,6 +59,8 @@ namespace FlaxCollaborate.Protocol
             bw.Write(ProtocolVersion);
             bw.Write(IsDedicatedServer);
             bw.Write(ServerHasState);
+            bw.WriteNullableString(GitBranch);
+            bw.WriteNullableString(GitCommitSha);
         }
 
         public override void Read(BinaryReader br)
@@ -68,6 +72,8 @@ namespace FlaxCollaborate.Protocol
             ProtocolVersion = br.ReadInt32();
             IsDedicatedServer = br.ReadBoolean();
             ServerHasState = br.ReadBoolean();
+            GitBranch = br.ReadNullableString();
+            GitCommitSha = br.ReadNullableString();
         }
     }
 
@@ -355,6 +361,35 @@ namespace FlaxCollaborate.Protocol
         {
             Success = br.ReadBoolean();
             Message = br.ReadNullableString();
+        }
+    }
+
+    public sealed class GitStatePacket : Packet
+    {
+        public override PacketId Id => PacketId.GitState;
+
+        public string Branch { get; set; }
+        public string CommitSha { get; set; }
+        public string PublishedBy { get; set; }
+        public string CommitMessage { get; set; }
+        public long TimestampUtcTicks { get; set; }
+
+        public override void Write(BinaryWriter bw)
+        {
+            bw.WriteNullableString(Branch);
+            bw.WriteNullableString(CommitSha);
+            bw.WriteNullableString(PublishedBy);
+            bw.WriteNullableString(CommitMessage);
+            bw.Write(TimestampUtcTicks);
+        }
+
+        public override void Read(BinaryReader br)
+        {
+            Branch = br.ReadNullableString();
+            CommitSha = br.ReadNullableString();
+            PublishedBy = br.ReadNullableString();
+            CommitMessage = br.ReadNullableString();
+            TimestampUtcTicks = br.ReadInt64();
         }
     }
 }

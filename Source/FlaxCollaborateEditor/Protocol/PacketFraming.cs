@@ -36,6 +36,7 @@ namespace FlaxCollaborate.Protocol
             { PacketId.ActivityLog, () => new ActivityLogPacket() },
             { PacketId.SaveRequest, () => new SaveRequestPacket() },
             { PacketId.SaveStatus, () => new SaveStatusPacket() },
+            { PacketId.GitState, () => new GitStatePacket() },
 
             // Presence/Locks
             { PacketId.CameraPose, () => new CameraPosePacket() },

@@ -45,8 +45,24 @@ namespace FlaxCollaborate
         /// </summary>
         public static SessionConfig Load(string filePath, string projectPath, string fallbackUsername, out bool rememberPassword)
         {
+            return Load(filePath, projectPath, fallbackUsername, out rememberPassword, out _, out _);
+        }
+
+        /// <summary>
+        /// Loads saved connection and workflow settings for <paramref name="projectPath"/>, falling back to the last saved settings or defaults.
+        /// </summary>
+        public static SessionConfig Load(
+            string filePath,
+            string projectPath,
+            string fallbackUsername,
+            out bool rememberPassword,
+            out bool syncScriptDrafts,
+            out bool pushAfterPublish)
+        {
             string defaultUser = !string.IsNullOrWhiteSpace(fallbackUsername) ? fallbackUsername.Trim() : "User";
             rememberPassword = true;
+            syncScriptDrafts = false;
+            pushAfterPublish = true;
 
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 return new SessionConfig { Username = defaultUser };
@@ -85,6 +101,8 @@ namespace FlaxCollaborate
                 float a = SanitizeAlpha(entry.ColorA, 1.0f);
 
                 rememberPassword = entry.RememberPassword;
+                syncScriptDrafts = entry.SyncScriptDrafts;
+                pushAfterPublish = entry.PushAfterPublish;
                 return new SessionConfig
                 {
                     Username = string.IsNullOrWhiteSpace(entry.Username) ? defaultUser : entry.Username.Trim(),
@@ -97,6 +115,8 @@ namespace FlaxCollaborate
             catch
             {
                 rememberPassword = true;
+                syncScriptDrafts = false;
+                pushAfterPublish = true;
                 return new SessionConfig { Username = defaultUser };
             }
         }
@@ -104,7 +124,13 @@ namespace FlaxCollaborate
         /// <summary>
         /// Saves connection settings atomically for <paramref name="projectPath"/> and updates the global fallback entry.
         /// </summary>
-        public static void Save(string filePath, string projectPath, SessionConfig config, bool rememberPassword)
+        public static void Save(
+            string filePath,
+            string projectPath,
+            SessionConfig config,
+            bool rememberPassword,
+            bool syncScriptDrafts = false,
+            bool pushAfterPublish = true)
         {
             if (string.IsNullOrEmpty(filePath) || config == null)
                 return;
@@ -147,7 +173,9 @@ namespace FlaxCollaborate
                 Host = string.IsNullOrWhiteSpace(config.Host) ? "127.0.0.1" : config.Host.Trim(),
                 Port = config.Port >= 1 && config.Port <= 65535 ? config.Port : 25874,
                 RememberPassword = rememberPassword,
-                Password = rememberPassword ? (config.Password ?? string.Empty) : string.Empty
+                Password = rememberPassword ? (config.Password ?? string.Empty) : string.Empty,
+                SyncScriptDrafts = syncScriptDrafts,
+                PushAfterPublish = pushAfterPublish
             };
 
             doc = new SettingsDocument
@@ -251,6 +279,8 @@ namespace FlaxCollaborate
             public int Port { get; set; } = 25874;
             public bool RememberPassword { get; set; } = true;
             public string Password { get; set; } = string.Empty;
+            public bool SyncScriptDrafts { get; set; } = false;
+            public bool PushAfterPublish { get; set; } = true;
         }
     }
 }

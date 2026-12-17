@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="../../Source/FlaxCollaborateEditor/CollaborateSettingsStore.cs" Link="CollaborateSettingsStore.cs" />
+    <Compile Include="../../Source/FlaxCollaborateEditor/GitHelper.cs" Link="GitHelper.cs" />
     <Compile Include="../../Source/FlaxCollaborateEditor/Protocol/**/*.cs" LinkBase="Protocol" />
     <Compile Include="../../Source/FlaxCollaborateEditor/Networking/**/*.cs" LinkBase="Networking" />
     <Compile Include="../../Server/FlaxCollaborate.Server/ServerConfig.cs" LinkBase="Server" />

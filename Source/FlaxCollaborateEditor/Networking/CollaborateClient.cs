@@ -49,6 +49,8 @@ namespace FlaxCollaborate.Networking
         public long LastAppliedSequence => Interlocked.Read(ref _lastAppliedSequence);
         public bool? IsInSync { get; private set; }
         public string SyncHealthSummary { get; private set; }
+        public string ServerGitBranch { get; private set; }
+        public string ServerGitCommitSha { get; private set; }
         public bool WasKickedOrRejected { get; private set; }
         public SessionFeedStore Feed { get; } = new SessionFeedStore();
 
@@ -58,6 +60,7 @@ namespace FlaxCollaborate.Networking
         public event Action<string> Disconnected;
         public event Action<string> LogMessage;
         public event Action SyncHealthChanged;
+        public event Action GitStateChanged;
 
         public async Task<(bool Success, string Error)> ConnectAsync(SessionConfig config, CancellationToken ct = default)
         {
@@ -118,6 +121,8 @@ namespace FlaxCollaborate.Networking
                         IsDedicatedServer = resp.IsDedicatedServer;
                         ServerHasState = resp.ServerHasState;
                         IsCatchingUp = resp.IsDedicatedServer && resp.ServerHasState;
+                        ServerGitBranch = resp.GitBranch;
+                        ServerGitCommitSha = resp.GitCommitSha;
                         _tcp = tcp;
                         _stream = stream;
                         _users.Clear();
@@ -268,7 +273,7 @@ namespace FlaxCollaborate.Networking
             });
         }
 
-        public void UploadSceneSnapshot(List<SceneEntryDto> scenes, bool resetRoom)
+        public void UploadSceneSnapshot(List<SceneEntryDto> scenes, bool resetRoom, string gitBranch = null, string gitCommitSha = null, bool updateGitBase = false)
         {
             if (!IsRunning)
                 return;
@@ -277,7 +282,10 @@ namespace FlaxCollaborate.Networking
             {
                 Scenes = scenes ?? new List<SceneEntryDto>(),
                 ResetRoom = resetRoom,
-                BaseSequence = LastAppliedSequence
+                BaseSequence = LastAppliedSequence,
+                UpdateGitBase = updateGitBase,
+                GitBranch = gitBranch,
+                GitCommitSha = gitCommitSha
             });
         }
 
@@ -668,6 +676,15 @@ namespace FlaxCollaborate.Networking
                     IsInSync = health.InSync;
                     SyncHealthSummary = health.Summary;
                     DispatchEvent(SyncHealthChanged);
+                    break;
+                }
+
+                case GitStatePacket gitState:
+                {
+                    ServerGitBranch = gitState.Branch;
+                    ServerGitCommitSha = gitState.CommitSha;
+                    DispatchEvent(GitStateChanged);
+                    DispatchEvent(() => PacketReceived?.Invoke(gitState, gitState.SenderId));
                     break;
                 }
 

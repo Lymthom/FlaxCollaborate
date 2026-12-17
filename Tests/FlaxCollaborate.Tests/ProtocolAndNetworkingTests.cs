@@ -40,6 +40,8 @@ namespace FlaxCollaborate.Tests
             await RunTestAsync("DedicatedServer_MultiClientChaosConvergence", DedicatedServer_MultiClientChaosConvergenceAsync, timeoutSeconds: 30);
             await RunTestAsync("DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplay", DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplayAsync, timeoutSeconds: 20);
             await RunTestAsync("SettingsStore_SaveLoad_PerProject_RememberPassword_And_CorruptRecovery", SettingsStore_SaveLoad_PerProject_RememberPassword_And_CorruptRecoveryAsync);
+            await RunTestAsync("GitHelper_PublishOnlyScenes_PreservesStagedCode_And_PullFastForward", GitHelper_PublishOnlyScenes_PreservesStagedCode_And_PullFastForwardAsync, timeoutSeconds: 25);
+            await RunTestAsync("DedicatedServer_GitState_SeedPersistAndPublishBroadcast", DedicatedServer_GitState_SeedPersistAndPublishBroadcastAsync, timeoutSeconds: 20);
 
             Console.WriteLine();
             Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -86,7 +88,7 @@ namespace FlaxCollaborate.Tests
             var packets = new Packet[]
             {
                 new HandshakeRequestPacket { SenderId = 1, ProtocolVersion = ProtocolConstants.ProtocolVersion, Username = "Alice", Password = "pw", Color = new NetColor(1, 0, 0, 1), Position = new NetVec3(1, 2, 3), Orientation = new NetQuat(0, 0, 0, 1) },
-                new HandshakeResponsePacket { SenderId = 1, Accepted = true, RejectReason = "", AssignedUserId = 2, HostName = "Host", ProtocolVersion = ProtocolConstants.ProtocolVersion, IsDedicatedServer = true, ServerHasState = true },
+                new HandshakeResponsePacket { SenderId = 1, Accepted = true, RejectReason = "", AssignedUserId = 2, HostName = "Host", ProtocolVersion = ProtocolConstants.ProtocolVersion, IsDedicatedServer = true, ServerHasState = true, GitBranch = "main", GitCommitSha = "0123456789abcdef" },
                 new HeartbeatPingPacket { SenderId = 1, TimestampUtcTicks = 123456789L },
                 new HeartbeatPongPacket { SenderId = 2, TimestampUtcTicks = 123456789L },
                 new UserJoinedPacket { SenderId = 1, User = new UserInfoDto { Id = 2, Name = "Bob", Color = new NetColor(0, 1, 0, 1), IsHost = false, Status = UserActivityStatus.Editing, Position = new NetVec3(4, 5, 6), Orientation = new NetQuat(0, 0, 0, 1), Selection = new[] { guid1 }, EditingScripts = new[] { "Game/A.cs" } } },
@@ -98,6 +100,7 @@ namespace FlaxCollaborate.Tests
                 new ActivityLogPacket { SenderId = 2, UserId = 2, Username = "Bob", Summary = "Moved Cube", TimestampUtcTicks = 1000L },
                 new SaveRequestPacket { SenderId = 2, RequestedBy = "Bob" },
                 new SaveStatusPacket { SenderId = 1, Success = true, Message = "Saved" },
+                new GitStatePacket { SenderId = 1, Branch = "main", CommitSha = "abcdef1234567890", PublishedBy = "Alice", CommitMessage = "Update scene", TimestampUtcTicks = 2000L },
                 new CameraPosePacket { SenderId = 2, UserId = 2, Position = new NetVec3(10, 20, 30), Orientation = new NetQuat(0, 0.5f, 0, 0.866f) },
                 new SelectionChangedPacket { SenderId = 2, UserId = 2, SelectedActorIds = new[] { guid1, guid2 } },
                 new EditLockRequestPacket { SenderId = 2, ActorIds = new[] { guid1 }, Acquire = true },
@@ -118,7 +121,7 @@ namespace FlaxCollaborate.Tests
                 new ScriptPropertiesPacket { SenderId = 2, ActorId = guid1, ScriptId = guid2, Enabled = false, OrderInParent = 1, ScriptJson = "{\"Speed\":5}", IsPartialPatch = true },
                 new ActorPrefabLinkPacket { SenderId = 2, ActorIds = new[] { guid1 }, PrefabIds = new[] { guid2 }, PrefabObjectIds = new[] { guid1 }, IsLinked = true },
                 new ServerSeedRequestPacket { SenderId = 1, IsInitialSeed = true, Reason = "Empty room" },
-                new SceneSnapshotUploadPacket { SenderId = 2, ResetRoom = true, Scenes = new List<SceneEntryDto> { new SceneEntryDto { SceneId = guid1, Name = "Scene 0", Path = "Content/Scene 0.scene", SceneBytes = new byte[] { 1, 2, 3, 4 } } } },
+                new SceneSnapshotUploadPacket { SenderId = 2, ResetRoom = true, Scenes = new List<SceneEntryDto> { new SceneEntryDto { SceneId = guid1, Name = "Scene 0", Path = "Content/Scene 0.scene", SceneBytes = new byte[] { 1, 2, 3, 4 } } }, UpdateGitBase = true, GitBranch = "main", GitCommitSha = "fedcba9876543210" },
                 new ScriptManifestPacket { SenderId = 1, Files = new List<ScriptFileEntryDto> { new ScriptFileEntryDto { RelativePath = "Game/A.cs", Sha256 = "abc", Revision = 1, ByteLength = 10, LastAuthor = "Host", ActiveEditors = new[] { "Bob" } } } },
                 new ScriptDraftStatusPacket { SenderId = 2, UserId = 2, Username = "Bob", RelativePath = "Game/A.cs", IsEditing = true },
                 new ScriptCommitRequestPacket { SenderId = 2, RelativePath = "Game/A.cs", BaseSha256 = "abc", ContentUtf8 = "class A {}", IsDeleted = false, ForceOverwrite = false },
@@ -144,7 +147,11 @@ namespace FlaxCollaborate.Tests
                 var decoded = await PacketFraming.ReadFrameAsync(oneByteStream, CancellationToken.None);
                 Assert(decoded != null && decoded.Id == p.Id && decoded.SenderId == p.SenderId && decoded.Sequence == p.Sequence, $"Roundtrip failed for {p.Id} (seq {p.Sequence} -> {decoded?.Sequence})");
                 if (decoded is HandshakeResponsePacket hr)
-                    Assert(hr.IsDedicatedServer && hr.ServerHasState, "HandshakeResponsePacket IsDedicatedServer/ServerHasState roundtrip failed");
+                    Assert(hr.IsDedicatedServer && hr.ServerHasState && hr.GitBranch == "main" && hr.GitCommitSha == "0123456789abcdef", "HandshakeResponsePacket IsDedicatedServer/ServerHasState/Git roundtrip failed");
+                else if (decoded is GitStatePacket gs)
+                    Assert(gs.Branch == "main" && gs.CommitSha == "abcdef1234567890" && gs.PublishedBy == "Alice" && gs.CommitMessage == "Update scene" && gs.TimestampUtcTicks == 2000L, "GitStatePacket roundtrip failed");
+                else if (decoded is SceneSnapshotUploadPacket ssu)
+                    Assert(ssu.UpdateGitBase && ssu.GitBranch == "main" && ssu.GitCommitSha == "fedcba9876543210", "SceneSnapshotUploadPacket Git roundtrip failed");
                 else if (decoded is SceneChecksumPacket sc)
                     Assert(sc.ChecksumSha256 == "deadbeef" && sc.SceneCount == 2 && sc.ActorCount == 42, "SceneChecksumPacket roundtrip failed");
                 else if (decoded is SyncHealthPacket sh)
@@ -1952,8 +1959,8 @@ namespace FlaxCollaborate.Tests
                 string projC = Path.Combine(tempDir, "ProjectC");
 
                 // 1. Missing file returns defaults
-                var def = CollaborateSettingsStore.Load(settingsPath, projA, "FallbackUser", out bool rememberDef);
-                Assert(rememberDef, "Default rememberPassword should be true");
+                var def = CollaborateSettingsStore.Load(settingsPath, projA, "FallbackUser", out bool rememberDef, out bool syncScriptsDef, out bool pushDef);
+                Assert(rememberDef && !syncScriptsDef && pushDef, "Default workflow flags should be remember=true, syncScripts=false, push=true");
                 Assert(def.Username == "FallbackUser" && def.Host == "127.0.0.1" && def.Port == 25874 && def.Password == string.Empty, "Default loaded settings mismatch");
 
                 // 2. Save Project A with RememberPassword = true and load with trailing separator / different casing
@@ -1965,14 +1972,14 @@ namespace FlaxCollaborate.Tests
                     Color = new NetColor(0.2f, 0.4f, 0.8f, 0.9f),
                     Password = "s3cr3t"
                 };
-                CollaborateSettingsStore.Save(settingsPath, projA, cfgA, rememberPassword: true);
+                CollaborateSettingsStore.Save(settingsPath, projA, cfgA, rememberPassword: true, syncScriptDrafts: true, pushAfterPublish: false);
 
                 string projAVariant = projA + Path.DirectorySeparatorChar;
                 if (OperatingSystem.IsWindows())
                     projAVariant = projAVariant.ToUpperInvariant();
 
-                var loadedA = CollaborateSettingsStore.Load(settingsPath, projAVariant, "FallbackUser", out bool rememberA);
-                Assert(rememberA, "Project A rememberPassword should be true");
+                var loadedA = CollaborateSettingsStore.Load(settingsPath, projAVariant, "FallbackUser", out bool rememberA, out bool syncScriptsA, out bool pushA);
+                Assert(rememberA && syncScriptsA && !pushA, "Project A workflow flags mismatch");
                 Assert(loadedA.Username == "Alice" && loadedA.Host == "10.0.0.5" && loadedA.Port == 26000 && loadedA.Password == "s3cr3t", "Project A settings mismatch");
                 Assert(Math.Abs(loadedA.Color.R - 0.2f) < 0.001f && Math.Abs(loadedA.Color.G - 0.4f) < 0.001f && Math.Abs(loadedA.Color.B - 0.8f) < 0.001f && Math.Abs(loadedA.Color.A - 0.9f) < 0.001f, "Project A color mismatch");
 
@@ -2031,6 +2038,195 @@ namespace FlaxCollaborate.Tests
             }
 
             return Task.CompletedTask;
+        }
+
+        private static Task GitHelper_PublishOnlyScenes_PreservesStagedCode_And_PullFastForwardAsync()
+        {
+            string tempDir = CreateTempDataDir();
+            string bareDir = Path.Combine(tempDir, "remote.git");
+            string cloneA = Path.Combine(tempDir, "cloneA");
+            string cloneB = Path.Combine(tempDir, "cloneB");
+
+            static void RunGitOrThrow(string cwd, params string[] args)
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("git")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    WorkingDirectory = cwd
+                };
+                psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
+                foreach (string a in args)
+                    psi.ArgumentList.Add(a);
+                using var p = System.Diagnostics.Process.Start(psi);
+                string stdout = p.StandardOutput.ReadToEnd();
+                string stderr = p.StandardError.ReadToEnd();
+                p.WaitForExit(15000);
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException($"git {string.Join(" ", args)} failed ({p.ExitCode}): {stderr}\n{stdout}");
+            }
+
+            try
+            {
+                Directory.CreateDirectory(bareDir);
+                RunGitOrThrow(bareDir, "init", "--bare");
+                RunGitOrThrow(tempDir, "clone", bareDir, cloneA);
+                RunGitOrThrow(cloneA, "config", "user.name", "Alice");
+                RunGitOrThrow(cloneA, "config", "user.email", "alice@example.com");
+                RunGitOrThrow(cloneA, "checkout", "-b", "main");
+
+                Directory.CreateDirectory(Path.Combine(cloneA, "Content"));
+                Directory.CreateDirectory(Path.Combine(cloneA, "Source"));
+                File.WriteAllText(Path.Combine(cloneA, "Content", "Main.scene"), "scene_v1");
+                File.WriteAllText(Path.Combine(cloneA, "Source", "Player.cs"), "class Player {}");
+                RunGitOrThrow(cloneA, "add", "-A");
+                RunGitOrThrow(cloneA, "commit", "-m", "Initial commit");
+                RunGitOrThrow(cloneA, "push", "-u", "origin", "main");
+
+                RunGitOrThrow(tempDir, "clone", "-b", "main", bareDir, cloneB);
+                RunGitOrThrow(cloneB, "config", "user.name", "Bob");
+                RunGitOrThrow(cloneB, "config", "user.email", "bob@example.com");
+
+                // Alice stages C# edits, modifies Main.scene, and creates an untracked NewSub.scene
+                File.WriteAllText(Path.Combine(cloneA, "Source", "Player.cs"), "class Player { int hp; }");
+                RunGitOrThrow(cloneA, "add", "Source/Player.cs");
+                File.WriteAllText(Path.Combine(cloneA, "Content", "Main.scene"), "scene_v2");
+                File.WriteAllText(Path.Combine(cloneA, "Content", "NewSub.scene"), "subscene_v1");
+
+                var relPaths = GitHelper.ToRepoRelativePaths(cloneA, new[]
+                {
+                    Path.Combine(cloneA, "Content", "Main.scene"),
+                    Path.Combine(cloneA, "Content", "NewSub.scene")
+                });
+                Assert(relPaths.Count == 2, $"Expected 2 relative paths, got {relPaths.Count}");
+
+                GitOperationResult pubRes = GitHelper.PublishScenePaths(
+                    cloneA,
+                    relPaths,
+                    "Update level geometry",
+                    new[] { "Bob", "Alice" },
+                    push: true);
+                Assert(pubRes.Success && pubRes.Pushed && !pubRes.NothingToCommit, $"Publish failed: {pubRes.Message}");
+                Assert(pubRes.Branch == "main" && !string.IsNullOrEmpty(pubRes.CommitSha), "Publish branch/sha missing");
+
+                // Repeat publish should report NothingToCommit and leave staged Source/Player.cs dirty
+                GitOperationResult repeatRes = GitHelper.PublishScenePaths(cloneA, relPaths, "Noop", null, push: true);
+                Assert(repeatRes.Success && repeatRes.NothingToCommit, $"Expected NothingToCommit, got {repeatRes.Message}");
+
+                var stateA = GitHelper.InspectRepo(cloneA);
+                Assert(stateA.DirtyPaths.Contains("Source/Player.cs"), "Staged Source/Player.cs should remain uncommitted after scene-only publish");
+                Assert(!stateA.DirtyPaths.Contains("Content/Main.scene") && !stateA.DirtyPaths.Contains("Content/NewSub.scene"), "Scene files should be clean after publish");
+
+                // Bob accidentally saved Main.scene locally and also edited Source/Player.cs
+                File.WriteAllText(Path.Combine(cloneB, "Content", "Main.scene"), "accidental_local_save");
+                File.WriteAllText(Path.Combine(cloneB, "Source", "Player.cs"), "class Player { float speed; }");
+
+                var dirtySceneB = GitHelper.FindDirtyPaths(cloneB, new[] { "Content/Main.scene" }, includeUntracked: false);
+                Assert(dirtySceneB.Count == 1 && dirtySceneB[0] == "Content/Main.scene", "Expected Main.scene to be dirty on Clone B");
+
+                GitOperationResult pullRes = GitHelper.DiscardPathsAndPullFastForward(cloneB, dirtySceneB, allowDiscard: true);
+                Assert(pullRes.Success, $"Clone B pull failed: {pullRes.Message}");
+                Assert(pullRes.CommitSha == pubRes.CommitSha, $"Clone B HEAD {pullRes.CommitSha} != Alice {pubRes.CommitSha}");
+                Assert(File.ReadAllText(Path.Combine(cloneB, "Content", "Main.scene")) == "scene_v2", "Clone B Main.scene should match remote after pull");
+                Assert(File.ReadAllText(Path.Combine(cloneB, "Source", "Player.cs")) == "class Player { float speed; }", "Clone B dirty Source/Player.cs should be preserved");
+                Assert(GitHelper.CompareCommits(cloneB, pullRes.CommitSha, pubRes.CommitSha) == GitCommitRelation.Same, "Expected Same commit relation");
+            }
+            finally
+            {
+                DeleteTempDataDir(tempDir);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static async Task DedicatedServer_GitState_SeedPersistAndPublishBroadcastAsync()
+        {
+            string dataDir = CreateTempDataDir();
+            var server1 = new DedicatedRoomServer(_ => { });
+            var server2 = new DedicatedRoomServer(_ => { });
+            var c1 = new CollaborateClient();
+            var c2 = new CollaborateClient();
+            var cLate = new CollaborateClient();
+
+            try
+            {
+                var (started1, err1) = await server1.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started1, $"Server 1 start failed: {err1}");
+
+                int c1Seeds = 0;
+                c1.PacketReceived += (p, _) => { if (p is ServerSeedRequestPacket) Interlocked.Increment(ref c1Seeds); };
+                var (ok1, ce1) = await c1.ConnectAsync(new SessionConfig { Username = "Alice", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok1, $"c1 connect failed: {ce1}");
+                await WaitUntilAsync(() => Volatile.Read(ref c1Seeds) == 1, description: "c1 seed request");
+
+                Guid sceneId = Guid.NewGuid();
+                var scenes = new List<SceneEntryDto>
+                {
+                    new SceneEntryDto { SceneId = sceneId, Name = "Main", Path = "Content/Main.scene", SceneBytes = new byte[] { 1, 2, 3 } }
+                };
+                c1.UploadSceneSnapshot(scenes, resetRoom: false, gitBranch: "main", gitCommitSha: "1111111111111111", updateGitBase: true);
+                await WaitUntilAsync(() => c1.ServerGitCommitSha == "1111111111111111", description: "c1 receives initial GitState broadcast");
+
+                // Connect c2 and verify HandshakeResponse populated ServerGitBranch/Sha
+                var (ok2, ce2) = await c2.ConnectAsync(new SessionConfig { Username = "Bob", Host = "127.0.0.1", Port = server1.BoundPort });
+                Assert(ok2, $"c2 connect failed: {ce2}");
+                Assert(c2.ServerGitBranch == "main" && c2.ServerGitCommitSha == "1111111111111111", $"c2 handshake Git state mismatch: {c2.ServerGitBranch}@{c2.ServerGitCommitSha}");
+
+                // Periodic compaction with updateGitBase:false must NOT overwrite existing Git base
+                c1.UploadSceneSnapshot(scenes, resetRoom: false, gitBranch: "other", gitCommitSha: "9999999999999999", updateGitBase: false);
+                await Task.Delay(100);
+
+                // Publish updates GitStatePacket -> broadcasts to both c1 and c2 and persists
+                c1.SendPacket(new GitStatePacket
+                {
+                    Branch = "feature/level",
+                    CommitSha = "2222222222222222",
+                    PublishedBy = "Alice",
+                    CommitMessage = "Published new level",
+                    TimestampUtcTicks = DateTime.UtcNow.Ticks
+                });
+
+                await WaitUntilAsync(() => c2.ServerGitBranch == "feature/level" && c2.ServerGitCommitSha == "2222222222222222",
+                    description: "c2 receives published GitStatePacket");
+
+                c1.Stop();
+                c2.Stop();
+                server1.Stop();
+
+                // Restart server2 on the same dataDir and verify meta.json preserved the published Git base
+                var (started2, err2) = await server2.StartAsync(new ServerConfig
+                {
+                    BindAddress = "127.0.0.1",
+                    Port = 0,
+                    DataDir = dataDir,
+                    CheckpointDeltaThreshold = 0,
+                    CheckpointIntervalSeconds = 0
+                }, IPAddress.Loopback);
+                Assert(started2, $"Server 2 start failed: {err2}");
+
+                var (okLate, ceLate) = await cLate.ConnectAsync(new SessionConfig { Username = "Charlie", Host = "127.0.0.1", Port = server2.BoundPort });
+                Assert(okLate, $"cLate connect failed: {ceLate}");
+                Assert(cLate.ServerGitBranch == "feature/level" && cLate.ServerGitCommitSha == "2222222222222222",
+                    $"Post-restart Git state mismatch: {cLate.ServerGitBranch}@{cLate.ServerGitCommitSha}");
+            }
+            finally
+            {
+                c1.Stop();
+                c2.Stop();
+                cLate.Stop();
+                server1.Stop();
+                server2.Stop();
+                DeleteTempDataDir(dataDir);
+            }
         }
 
         private sealed class ChaosActor

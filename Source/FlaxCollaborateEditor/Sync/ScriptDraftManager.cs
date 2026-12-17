@@ -991,7 +991,7 @@ namespace FlaxCollaborate.Sync
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
 
-                File.WriteAllText(fullPath, contentUtf8 ?? string.Empty, Encoding.UTF8);
+                File.WriteAllText(fullPath, contentUtf8 ?? string.Empty, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
         }
 

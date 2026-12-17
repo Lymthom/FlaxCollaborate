@@ -142,6 +142,7 @@ namespace FlaxCollaborate.Networking
         public Func<int, ScriptCommitRequestPacket, Task> OnScriptCommitRequested { get; set; }
         public Func<int, ScriptPullRequestPacket, Task> OnScriptPullRequested { get; set; }
         public Func<string, bool> OnSaveRequested { get; set; }
+        public Func<(string Branch, string CommitSha)> GitStateProvider { get; set; }
 
         public int BoundPort { get; private set; }
         public bool IsRunning { get { lock (_stateLock) return _isRunning; } }
@@ -155,6 +156,8 @@ namespace FlaxCollaborate.Networking
         public long LastAppliedSequence => Interlocked.Read(ref _sequence);
         public bool? IsInSync { get; private set; }
         public string SyncHealthSummary { get; private set; }
+        public string ServerGitBranch { get; private set; }
+        public string ServerGitCommitSha { get; private set; }
         public SessionFeedStore Feed { get; } = new SessionFeedStore();
 
         public event Action<Packet, int> PacketReceived;
@@ -163,6 +166,7 @@ namespace FlaxCollaborate.Networking
         public event Action<string> Disconnected;
         public event Action<string> LogMessage;
         public event Action SyncHealthChanged;
+        public event Action GitStateChanged;
 
         public Task<(bool Success, string Error)> StartAsync(SessionConfig config, IPAddress bindAddress = null)
         {
@@ -181,6 +185,17 @@ namespace FlaxCollaborate.Networking
                     Interlocked.Exchange(ref _sequence, 0);
                     IsInSync = null;
                     SyncHealthSummary = null;
+                    if (GitStateProvider != null)
+                    {
+                        var gs = GitStateProvider();
+                        ServerGitBranch = gs.Branch;
+                        ServerGitCommitSha = gs.CommitSha;
+                    }
+                    else
+                    {
+                        ServerGitBranch = null;
+                        ServerGitCommitSha = null;
+                    }
                     _users.Clear();
                     _clients.Clear();
                     _locks.Clear();
@@ -367,6 +382,11 @@ namespace FlaxCollaborate.Networking
                         }
                     }
                     DispatchEvent(UsersChanged);
+                    break;
+                case GitStatePacket gitState:
+                    ServerGitBranch = gitState.Branch;
+                    ServerGitCommitSha = gitState.CommitSha;
+                    DispatchEvent(GitStateChanged);
                     break;
                 case UserStatusChangedPacket status:
                     lock (_stateLock)
@@ -668,6 +688,15 @@ namespace FlaxCollaborate.Networking
                 }
 
                 // 1. Handshake accepted
+                string gitBranch = ServerGitBranch;
+                string gitSha = ServerGitCommitSha;
+                if (GitStateProvider != null)
+                {
+                    var gs = GitStateProvider();
+                    gitBranch = gs.Branch;
+                    gitSha = gs.CommitSha;
+                }
+
                 await client.SendFrameAsync(PacketFraming.EncodeFrame(new HandshakeResponsePacket
                 {
                     SenderId = LocalUser.Id,
@@ -677,7 +706,9 @@ namespace FlaxCollaborate.Networking
                     HostName = LocalUser.Name,
                     ProtocolVersion = ProtocolConstants.ProtocolVersion,
                     IsDedicatedServer = false,
-                    ServerHasState = true
+                    ServerHasState = true,
+                    GitBranch = gitBranch,
+                    GitCommitSha = gitSha
                 }), serverCt).ConfigureAwait(false);
 
                 // 2. Full users list
@@ -859,6 +890,10 @@ namespace FlaxCollaborate.Networking
                 case ScriptPullRequestPacket pullReq:
                     if (OnScriptPullRequested != null)
                         await OnScriptPullRequested(client.UserId, pullReq).ConfigureAwait(false);
+                    break;
+
+                case GitStatePacket:
+                    // Host-authoritative in P2P mode; ignore client-sent GitStatePacket.
                     break;
 
                 case ScriptDraftStatusPacket draftStatus:

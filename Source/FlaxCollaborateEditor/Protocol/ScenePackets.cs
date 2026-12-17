@@ -96,6 +96,9 @@ namespace FlaxCollaborate.Protocol
         public List<SceneEntryDto> Scenes { get; set; } = new List<SceneEntryDto>();
         public bool ResetRoom { get; set; }
         public long BaseSequence { get; set; }
+        public bool UpdateGitBase { get; set; }
+        public string GitBranch { get; set; }
+        public string GitCommitSha { get; set; }
 
         public override void Write(BinaryWriter bw)
         {
@@ -113,6 +116,9 @@ namespace FlaxCollaborate.Protocol
             }
             bw.Write(ResetRoom);
             bw.Write(BaseSequence);
+            bw.Write(UpdateGitBase);
+            bw.WriteNullableString(GitBranch);
+            bw.WriteNullableString(GitCommitSha);
         }
 
         public override void Read(BinaryReader br)
@@ -127,6 +133,9 @@ namespace FlaxCollaborate.Protocol
             }
             ResetRoom = br.ReadBoolean();
             BaseSequence = br.ReadInt64();
+            UpdateGitBase = br.ReadBoolean();
+            GitBranch = br.ReadNullableString();
+            GitCommitSha = br.ReadNullableString();
         }
     }
 

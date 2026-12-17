@@ -20,6 +20,8 @@ namespace FlaxCollaborate.Networking
         long LastAppliedSequence { get; }
         bool? IsInSync { get; }
         string SyncHealthSummary { get; }
+        string ServerGitBranch { get; }
+        string ServerGitCommitSha { get; }
         SessionFeedStore Feed { get; }
 
         IReadOnlyList<CollaboratorInfo> GetUsersSnapshot();
@@ -39,5 +41,6 @@ namespace FlaxCollaborate.Networking
         event Action<string> Disconnected;
         event Action<string> LogMessage;
         event Action SyncHealthChanged;
+        event Action GitStateChanged;
     }
 }

@@ -18,6 +18,7 @@ namespace FlaxCollaborate.Protocol
         ActivityLog = 11,
         SaveRequest = 12,
         SaveStatus = 13,
+        GitState = 14,
 
         // Presence/Locks
         CameraPose = 30,

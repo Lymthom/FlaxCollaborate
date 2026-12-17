@@ -28,6 +28,7 @@ namespace FlaxCollaborate.UI
         private readonly IntValueBox _portBox;
         private readonly TextBox _passwordBox;
         private readonly CheckBox _rememberPasswordBox;
+        private readonly CheckBox _syncScriptDraftsBox;
         private readonly Button _hostButton;
         private readonly Button _joinButton;
         private readonly Label _statusLabel;
@@ -36,6 +37,10 @@ namespace FlaxCollaborate.UI
         private readonly VerticalPanel _activePanel;
         private readonly Label _summaryLabel;
         private readonly Label _syncHealthLabel;
+        private readonly Label _gitStatusLabel;
+        private readonly HorizontalPanel _gitActionRow;
+        private readonly Button _gitPullButton;
+        private readonly Button _gitRefreshButton;
         private readonly HorizontalPanel _missingAssetsPanel;
         private readonly Label _missingAssetsLabel;
         private readonly Button _recheckAssetsButton;
@@ -43,10 +48,17 @@ namespace FlaxCollaborate.UI
         private readonly Button _saveButton;
         private readonly Button _resetServerButton;
         private readonly Button _disconnectButton;
+        private readonly VerticalPanel _publishGitPanel;
+        private readonly TextBox _commitMessageBox;
+        private readonly CheckBox _pushAfterCommitBox;
+        private readonly Button _publishButton;
+        private readonly Label _gitFeedbackLabel;
 
         private bool _isConnecting;
         private bool _wasReconnecting;
         private bool _hasUnsavedEdits;
+        private bool _isGitBusy;
+        private bool _hasExplicitGitFeedback;
 
         /// <summary>
         /// Initializes a new <see cref="SessionTab"/>.
@@ -160,6 +172,42 @@ namespace FlaxCollaborate.UI
                 Parent = rememberRow
             };
 
+            var scriptSyncRow = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                Height = 22,
+                AutoSize = false,
+                ControlChildSize = false,
+                Spacing = 8,
+                Parent = _connectPanel
+            };
+
+            _ = new Label
+            {
+                Text = string.Empty,
+                Width = 85,
+                Height = 22,
+                Parent = scriptSyncRow
+            };
+
+            _syncScriptDraftsBox = new CheckBox(0, 3, _host.SyncScriptDrafts, 16)
+            {
+                TooltipText = "When unchecked (recommended), C# scripts stay managed solely by Git instead of syncing via the Drafts tab",
+                Parent = scriptSyncRow
+            };
+
+            _ = new Label
+            {
+                Text = "Sync script drafts (off = Git only)",
+                Width = 240,
+                Height = 22,
+                HorizontalAlignment = TextAlignment.Near,
+                VerticalAlignment = TextAlignment.Center,
+                TooltipText = "When unchecked (recommended), C# scripts stay managed solely by Git instead of syncing via the Drafts tab",
+                Parent = scriptSyncRow
+            };
+
             _usernameBox.TextChanged += () => _hasUnsavedEdits = true;
             _usernameBox.EditEnd += () => SaveDraftSettings(immediate: true);
             _hostIpBox.TextChanged += () => _hasUnsavedEdits = true;
@@ -171,6 +219,7 @@ namespace FlaxCollaborate.UI
             _portBox.SlidingEnd += () => SaveDraftSettings(immediate: true);
             _colorBox.ValueChanged += () => SaveDraftSettings(immediate: false);
             _rememberPasswordBox.StateChanged += _ => SaveDraftSettings(immediate: true);
+            _syncScriptDraftsBox.StateChanged += _ => SaveDraftSettings(immediate: true);
 
             var actionRow = new HorizontalPanel
             {
@@ -252,6 +301,50 @@ namespace FlaxCollaborate.UI
                 TextColor = Style.Current.ForegroundGrey,
                 Parent = _activePanel
             };
+
+            _gitStatusLabel = new Label
+            {
+                Text = string.Empty,
+                Pivot = Float2.Zero,
+                AutoHeight = true,
+                Wrapping = TextWrapping.WrapWords,
+                TextColor = Style.Current.ForegroundGrey,
+                Visible = false,
+                Parent = _activePanel
+            };
+
+            _gitActionRow = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                Height = 26,
+                AutoSize = false,
+                ControlChildSize = false,
+                Spacing = 6,
+                Visible = false,
+                Parent = _activePanel
+            };
+
+            _gitPullButton = new Button
+            {
+                Text = "Git Pull",
+                Width = 75,
+                Height = 24,
+                TooltipText = "Run git pull --ff-only (prompts before discarding any local disk edits to open scenes)",
+                Visible = false,
+                Parent = _gitActionRow
+            };
+            _gitPullButton.Clicked += () => _ = PullFromGitAsync();
+
+            _gitRefreshButton = new Button
+            {
+                Text = "Refresh Git",
+                Width = 85,
+                Height = 24,
+                TooltipText = "Re-check local Git branch/commit against the server",
+                Parent = _gitActionRow
+            };
+            _gitRefreshButton.Clicked += () => _ = RefreshGitAsync();
 
             _missingAssetsPanel = new HorizontalPanel
             {
@@ -336,6 +429,73 @@ namespace FlaxCollaborate.UI
             };
             _disconnectButton.Clicked += () => _host.Disconnect();
 
+            _publishGitPanel = new VerticalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                AutoSize = true,
+                Spacing = 4,
+                Visible = false,
+                Parent = _activePanel
+            };
+
+            var publishRow = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                Height = 28,
+                AutoSize = false,
+                ControlChildSize = false,
+                Spacing = 6,
+                Parent = _publishGitPanel
+            };
+
+            _commitMessageBox = new TextBox
+            {
+                Width = 215,
+                Height = 24,
+                WatermarkText = "Scene commit message...",
+                Parent = publishRow
+            };
+
+            _pushAfterCommitBox = new CheckBox(0, 4, _host.PushAfterPublish, 16)
+            {
+                TooltipText = "Run git push automatically after committing the scene",
+                Parent = publishRow
+            };
+            _pushAfterCommitBox.StateChanged += _ => SaveDraftSettings(immediate: true);
+
+            _ = new Label
+            {
+                Text = "Push",
+                Width = 34,
+                Height = 24,
+                HorizontalAlignment = TextAlignment.Near,
+                VerticalAlignment = TextAlignment.Center,
+                Parent = publishRow
+            };
+
+            _publishButton = new Button
+            {
+                Text = "Publish Scene",
+                Width = 105,
+                Height = 24,
+                TooltipText = "Save open scenes, commit only scene files to Git, optionally push, and update the server base",
+                Parent = publishRow
+            };
+            _publishButton.Clicked += () => _ = PublishSceneAsync();
+
+            _gitFeedbackLabel = new Label
+            {
+                Text = string.Empty,
+                Pivot = Float2.Zero,
+                AutoHeight = true,
+                Wrapping = TextWrapping.WrapWords,
+                TextColor = Style.Current.ForegroundGrey,
+                Visible = false,
+                Parent = _publishGitPanel
+            };
+
             Refresh();
         }
 
@@ -397,7 +557,7 @@ namespace FlaxCollaborate.UI
             {
                 _summaryLabel.Text = $"Connected to Dedicated Server {hostIp}:{port} | {userCount} collaborator(s) online | Ping: {session.LocalPingMs} ms";
                 _saveButton.Text = "Save Local (Git)";
-                _saveButton.TooltipText = "Save synced scenes to your local disk so you can commit and push to Git";
+                _saveButton.TooltipText = "Save synced scenes to your local disk (only one person should commit & push)";
             }
             else
             {
@@ -450,6 +610,44 @@ namespace FlaxCollaborate.UI
 
             _resyncButton.Visible = !_host.IsHosting;
             _resetServerButton.Visible = _host.IsConnectedToDedicatedServer;
+
+            string gitText = _host.GitStatusText;
+            _gitStatusLabel.Visible = !string.IsNullOrEmpty(gitText);
+            if (_gitStatusLabel.Visible)
+            {
+                _gitStatusLabel.Text = gitText;
+                if (_host.IsGitWarning)
+                    _gitStatusLabel.TextColor = AmberColor;
+                else if (gitText.Contains("(in sync)", StringComparison.Ordinal))
+                    _gitStatusLabel.TextColor = GreenColor;
+                else
+                    _gitStatusLabel.TextColor = Style.Current.ForegroundGrey;
+            }
+
+            bool isGitRepo = _host.IsGitRepo;
+            _gitActionRow.Visible = isGitRepo;
+            _gitPullButton.Visible = isGitRepo && _host.CanGitPull;
+            _gitPullButton.Enabled = !_isGitBusy;
+            _gitRefreshButton.Visible = isGitRepo;
+            _gitRefreshButton.Enabled = !_isGitBusy;
+
+            _publishGitPanel.Visible = isGitRepo && (_host.IsHosting || _host.IsConnectedToDedicatedServer);
+            _publishButton.Enabled = !_isGitBusy;
+
+            if (!_isGitBusy && !_hasExplicitGitFeedback)
+            {
+                string notice = _host.LastGitNotice;
+                if (!string.IsNullOrEmpty(notice))
+                {
+                    _gitFeedbackLabel.TextColor = AmberColor;
+                    _gitFeedbackLabel.Text = notice;
+                    _gitFeedbackLabel.Visible = true;
+                }
+                else
+                {
+                    _gitFeedbackLabel.Visible = false;
+                }
+            }
         }
 
         /// <summary>
@@ -464,7 +662,92 @@ namespace FlaxCollaborate.UI
         private void SaveDraftSettings(bool immediate)
         {
             _hasUnsavedEdits = false;
-            _host.SaveSettings(BuildConfig(), _rememberPasswordBox.Checked, immediate);
+            bool push = _pushAfterCommitBox != null ? _pushAfterCommitBox.Checked : _host.PushAfterPublish;
+            _host.SaveSettings(BuildConfig(), _rememberPasswordBox.Checked, _syncScriptDraftsBox.Checked, push, immediate);
+        }
+
+        private async Task PublishSceneAsync()
+        {
+            if (_isGitBusy)
+                return;
+
+            _isGitBusy = true;
+            _hasExplicitGitFeedback = true;
+            _gitFeedbackLabel.TextColor = Style.Current.ForegroundGrey;
+            _gitFeedbackLabel.Text = _pushAfterCommitBox.Checked ? "Publishing & pushing scene..." : "Committing scene...";
+            _gitFeedbackLabel.Visible = true;
+            Refresh();
+
+            try
+            {
+                var (ok, message) = await _host.PublishSceneToGitAsync(_commitMessageBox.Text, _pushAfterCommitBox.Checked);
+                _gitFeedbackLabel.TextColor = ok ? GreenColor : RedColor;
+                _gitFeedbackLabel.Text = message ?? string.Empty;
+                _gitFeedbackLabel.Visible = !string.IsNullOrEmpty(_gitFeedbackLabel.Text);
+                if (ok)
+                    _commitMessageBox.Text = string.Empty;
+            }
+            catch (Exception ex)
+            {
+                _gitFeedbackLabel.TextColor = RedColor;
+                _gitFeedbackLabel.Text = ex.Message;
+                _gitFeedbackLabel.Visible = true;
+            }
+            finally
+            {
+                _isGitBusy = false;
+                Refresh();
+            }
+        }
+
+        private async Task PullFromGitAsync()
+        {
+            if (_isGitBusy)
+                return;
+
+            _isGitBusy = true;
+            _hasExplicitGitFeedback = true;
+            _gitFeedbackLabel.TextColor = Style.Current.ForegroundGrey;
+            _gitFeedbackLabel.Text = "Running git pull --ff-only...";
+            _gitFeedbackLabel.Visible = true;
+            Refresh();
+
+            try
+            {
+                var (ok, message) = await _host.PullFromGitAsync();
+                _gitFeedbackLabel.TextColor = ok ? GreenColor : RedColor;
+                _gitFeedbackLabel.Text = message ?? string.Empty;
+                _gitFeedbackLabel.Visible = !string.IsNullOrEmpty(_gitFeedbackLabel.Text);
+            }
+            catch (Exception ex)
+            {
+                _gitFeedbackLabel.TextColor = RedColor;
+                _gitFeedbackLabel.Text = ex.Message;
+                _gitFeedbackLabel.Visible = true;
+            }
+            finally
+            {
+                _isGitBusy = false;
+                Refresh();
+            }
+        }
+
+        private async Task RefreshGitAsync()
+        {
+            if (_isGitBusy)
+                return;
+
+            _isGitBusy = true;
+            Refresh();
+            try
+            {
+                await _host.RefreshGitStatusAsync();
+            }
+            finally
+            {
+                _isGitBusy = false;
+                Refresh();
+            }
         }
 
         private SessionConfig BuildConfig()
@@ -502,7 +785,7 @@ namespace FlaxCollaborate.UI
             {
                 var config = BuildConfig();
                 _hasUnsavedEdits = false;
-                _host.SaveSettings(config, _rememberPasswordBox.Checked, immediate: true);
+                _host.SaveSettings(config, _rememberPasswordBox.Checked, _syncScriptDraftsBox.Checked, _pushAfterCommitBox.Checked, immediate: true);
                 var result = isHost
                     ? await _host.StartHostAsync(config)
                     : await _host.JoinAsync(config);

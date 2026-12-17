@@ -56,8 +56,17 @@ namespace FlaxCollaborate
         private int _reconnectAttempt;
         private bool _isDisposing;
         private bool _rememberPassword = true;
+        private bool _syncScriptDrafts;
+        private bool _pushAfterPublish = true;
         private bool _settingsSaveDirty;
         private float _settingsSaveTimer;
+
+        private GitRepoState _localGitState = new GitRepoState();
+        private GitCommitRelation _gitRelation = GitCommitRelation.Unknown;
+        private string _gitStatusText = string.Empty;
+        private bool _isGitWarning;
+        private bool _canGitPull;
+        private string _lastGitNotice = string.Empty;
 
         /// <summary>Gets the active plugin instance.</summary>
         public static CollaboratePlugin Instance { get; private set; }
@@ -70,6 +79,27 @@ namespace FlaxCollaborate
 
         /// <inheritdoc />
         public bool RememberPassword => _rememberPassword;
+
+        /// <inheritdoc />
+        public bool SyncScriptDrafts => _syncScriptDrafts;
+
+        /// <inheritdoc />
+        public bool PushAfterPublish => _pushAfterPublish;
+
+        /// <inheritdoc />
+        public string GitStatusText => _gitStatusText;
+
+        /// <inheritdoc />
+        public bool IsGitWarning => _isGitWarning;
+
+        /// <inheritdoc />
+        public bool IsGitRepo => _localGitState != null && _localGitState.IsGitRepo;
+
+        /// <inheritdoc />
+        public bool CanGitPull => _canGitPull;
+
+        /// <inheritdoc />
+        public string LastGitNotice => _lastGitNotice;
 
         /// <inheritdoc />
         public ScriptDraftManager Drafts => _drafts;
@@ -243,13 +273,15 @@ namespace FlaxCollaborate
         }
 
         /// <inheritdoc />
-        public void SaveSettings(SessionConfig config, bool rememberPassword, bool immediate = true)
+        public void SaveSettings(SessionConfig config, bool rememberPassword, bool syncScriptDrafts, bool pushAfterPublish, bool immediate = true)
         {
             if (config == null)
                 return;
 
             _lastConfig = CloneConfig(config);
             _rememberPassword = rememberPassword;
+            _syncScriptDrafts = syncScriptDrafts;
+            _pushAfterPublish = pushAfterPublish;
 
             if (immediate)
             {
@@ -265,6 +297,195 @@ namespace FlaxCollaborate
         }
 
         /// <inheritdoc />
+        public async Task RefreshGitStatusAsync()
+        {
+            string projectFolder = Globals.ProjectFolder;
+            string serverSha = _session?.ServerGitCommitSha;
+
+            var (repoState, relation) = await Task.Run(() =>
+            {
+                GitRepoState state = GitHelper.InspectRepo(projectFolder);
+                GitCommitRelation rel = (state.IsGitRepo && !string.IsNullOrWhiteSpace(serverSha))
+                    ? GitHelper.CompareCommits(state.RepoRoot, state.CommitSha, serverSha)
+                    : GitCommitRelation.Unknown;
+                return (state, rel);
+            });
+
+            if (_isDisposing)
+                return;
+
+            _localGitState = repoState;
+            _gitRelation = relation;
+            UpdateGitStatusSummary();
+            _window?.RefreshSessionState();
+        }
+
+        /// <inheritdoc />
+        public async Task<(bool ok, string message)> PublishSceneToGitAsync(string commitMessage, bool push)
+        {
+            if (_session == null || !_session.IsRunning || (!IsHosting && !IsConnectedToDedicatedServer))
+                return (false, "Connect as Host or to a Dedicated Server to publish.");
+
+            string projectFolder = Globals.ProjectFolder;
+            GitRepoState state = await Task.Run(() => GitHelper.InspectRepo(projectFolder));
+            if (!state.IsGitRepo)
+            {
+                _localGitState = state;
+                UpdateGitStatusSummary();
+                return (false, "Project folder is not inside a Git repository.");
+            }
+
+            _localGitState = state;
+            if (!string.IsNullOrEmpty(_session.ServerGitCommitSha))
+            {
+                _gitRelation = await Task.Run(() => GitHelper.CompareCommits(state.RepoRoot, state.CommitSha, _session.ServerGitCommitSha));
+                UpdateGitStatusSummary();
+
+                bool branchDiffers = !string.IsNullOrEmpty(_session.ServerGitBranch)
+                    && !string.Equals(_session.ServerGitBranch, state.Branch, StringComparison.Ordinal);
+
+                if (branchDiffers ||
+                    _gitRelation == GitCommitRelation.LocalBehind ||
+                    _gitRelation == GitCommitRelation.Diverged ||
+                    _gitRelation == GitCommitRelation.RemoteCommitMissing)
+                {
+                    DialogResult confirm = MessageBox.Show(
+                        "Your local Git branch/commit is behind or differs from the server's scene base. Publish anyway?",
+                        "Publish Scene to Git",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+
+                    if (confirm != DialogResult.Yes)
+                        return (false, "Publish cancelled.");
+                }
+            }
+
+            Editor.Instance.Scene.SaveScenes();
+
+            var rawPaths = new List<string>();
+            int sceneCount = Level.ScenesCount;
+            for (int i = 0; i < sceneCount; i++)
+            {
+                Scene scene = Level.GetScene(i);
+                if (scene == null || !scene)
+                    continue;
+
+                if (!string.IsNullOrWhiteSpace(scene.Path))
+                    rawPaths.Add(scene.Path);
+                if (!string.IsNullOrWhiteSpace(scene.DataFolderPath))
+                    rawPaths.Add(scene.DataFolderPath);
+            }
+
+            List<string> relativePaths = GitHelper.ToRepoRelativePaths(state.RepoRoot, rawPaths);
+            if (relativePaths.Count == 0)
+                return (false, "No saved scene files found inside the Git repository.");
+
+            int localUserId = _session.LocalUser?.Id ?? -1;
+            var otherCollaborators = _session.GetUsersSnapshot()
+                .Where(u => u.Id != localUserId && !string.IsNullOrWhiteSpace(u.Name))
+                .Select(u => u.Name)
+                .ToList();
+
+            GitOperationResult result = await Task.Run(() =>
+                GitHelper.PublishScenePaths(state.RepoRoot, relativePaths, commitMessage, otherCollaborators, push));
+
+            if (!result.Success || result.NothingToCommit)
+                return (result.Success, result.Message);
+
+            _pushAfterPublish = push;
+            PersistSettingsNow();
+
+            string localName = _session.LocalUser?.Name ?? "User";
+            string subject = string.IsNullOrWhiteSpace(commitMessage) ? "Update scene via Team Create" : commitMessage.Trim();
+
+            if (_session is CollaborateClient client && client.IsDedicatedServer)
+            {
+                var scenes = SceneSnapshotManager.CaptureLoadedScenes();
+                client.UploadSceneSnapshot(scenes, resetRoom: false, gitBranch: result.Branch, gitCommitSha: result.CommitSha, updateGitBase: true);
+                client.SendPacket(new GitStatePacket
+                {
+                    Branch = result.Branch,
+                    CommitSha = result.CommitSha,
+                    PublishedBy = localName,
+                    CommitMessage = subject,
+                    TimestampUtcTicks = DateTime.UtcNow.Ticks
+                });
+            }
+            else if (_session is CollaborateServer server)
+            {
+                server.SendPacket(new GitStatePacket
+                {
+                    Branch = result.Branch,
+                    CommitSha = result.CommitSha,
+                    PublishedBy = localName,
+                    CommitMessage = subject,
+                    TimestampUtcTicks = DateTime.UtcNow.Ticks
+                });
+            }
+
+            _session.LogActivity($"published scene to Git ({result.Branch} @ {GitHelper.ShortenSha(result.CommitSha)}): {subject}");
+            _lastGitNotice = string.Empty;
+            await RefreshGitStatusAsync();
+            return (true, result.Message);
+        }
+
+        /// <inheritdoc />
+        public async Task<(bool ok, string message)> PullFromGitAsync()
+        {
+            string projectFolder = Globals.ProjectFolder;
+            GitRepoState state = await Task.Run(() => GitHelper.InspectRepo(projectFolder));
+            if (!state.IsGitRepo)
+            {
+                _localGitState = state;
+                UpdateGitStatusSummary();
+                return (false, "Project folder is not inside a Git repository.");
+            }
+
+            var rawPaths = new List<string>();
+            int sceneCount = Level.ScenesCount;
+            for (int i = 0; i < sceneCount; i++)
+            {
+                Scene scene = Level.GetScene(i);
+                if (scene == null || !scene)
+                    continue;
+
+                if (!string.IsNullOrWhiteSpace(scene.Path))
+                    rawPaths.Add(scene.Path);
+                if (!string.IsNullOrWhiteSpace(scene.DataFolderPath))
+                    rawPaths.Add(scene.DataFolderPath);
+            }
+
+            List<string> relScenePaths = GitHelper.ToRepoRelativePaths(state.RepoRoot, rawPaths);
+            List<string> dirtyTracked = relScenePaths.Count > 0
+                ? await Task.Run(() => GitHelper.FindDirtyPaths(state.RepoRoot, relScenePaths, includeUntracked: false))
+                : new List<string>();
+
+            if (dirtyTracked.Count > 0)
+            {
+                DialogResult answer = MessageBox.Show(
+                    $"Discard local disk changes to:\n{string.Join("\n", dirtyTracked)}\n\nso 'git pull --ff-only' can succeed? (Your live session and unrelated files will not be touched.)",
+                    "Git Pull",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+
+                if (answer != DialogResult.Yes)
+                    return (false, "Git pull cancelled.");
+            }
+
+            GitOperationResult result = await Task.Run(() =>
+                GitHelper.DiscardPathsAndPullFastForward(state.RepoRoot, dirtyTracked, allowDiscard: dirtyTracked.Count > 0));
+
+            if (result.Success)
+            {
+                _lastGitNotice = string.Empty;
+                RunMissingAssetScan();
+                await RefreshGitStatusAsync();
+            }
+
+            return (result.Success, result.Message);
+        }
+
+        /// <inheritdoc />
         public async Task<(bool ok, string error)> StartHostAsync(SessionConfig config)
         {
             if (config == null)
@@ -277,19 +498,24 @@ namespace FlaxCollaborate
             _settingsSaveDirty = false;
             _settingsSaveTimer = 0.0f;
             PersistSettingsNow();
+            _localGitState = GitHelper.InspectRepo(Globals.ProjectFolder);
+            _lastGitNotice = string.Empty;
 
             var server = new CollaborateServer(DispatchToMainThread)
             {
                 CaptureSceneSnapshotProvider = SceneSnapshotManager.CaptureLoadedScenes,
-                ScriptManifestProvider = () => _drafts.BuildHostManifest(),
+                ScriptManifestProvider = () => (_syncScriptDrafts && _drafts != null) ? _drafts.BuildHostManifest() : new ScriptManifestPacket(),
+                GitStateProvider = () => (_localGitState?.Branch ?? string.Empty, _localGitState?.CommitSha ?? string.Empty),
                 OnScriptCommitRequested = (senderId, req) =>
                 {
-                    _drafts.HandleCommitRequestOnHost(senderId, req);
+                    if (_syncScriptDrafts && _drafts != null)
+                        _drafts.HandleCommitRequestOnHost(senderId, req);
                     return Task.CompletedTask;
                 },
                 OnScriptPullRequested = (senderId, req) =>
                 {
-                    _drafts.HandlePullRequestOnHost(senderId, req);
+                    if (_syncScriptDrafts && _drafts != null)
+                        _drafts.HandlePullRequestOnHost(senderId, req);
                     return Task.CompletedTask;
                 },
                 OnSaveRequested = requestedBy =>
@@ -310,9 +536,11 @@ namespace FlaxCollaborate
 
             _session = server;
             _sceneSync.Attach(server);
-            _drafts.Attach(server);
+            if (_syncScriptDrafts)
+                _drafts.Attach(server);
             SyncPeerVisuals();
             _cameraRenderer?.ResetLocalPoseBroadcast();
+            UpdateGitStatusSummary();
             _window?.RefreshAll();
             _statusBar?.Refresh();
             return (true, null);
@@ -349,9 +577,11 @@ namespace FlaxCollaborate
 
             _session = client;
             _sceneSync.Attach(client);
-            _drafts.Attach(client);
+            if (_syncScriptDrafts)
+                _drafts.Attach(client);
             SyncPeerVisuals();
             _cameraRenderer?.ResetLocalPoseBroadcast();
+            _ = RefreshGitStatusAsync();
             _window?.RefreshAll();
             _statusBar?.Refresh();
             return (true, null);
@@ -404,8 +634,9 @@ namespace FlaxCollaborate
             if (_session is not CollaborateClient client || !client.IsRunning || !client.IsDedicatedServer)
                 return;
 
+            string targetDesc = _syncScriptDrafts ? "scenes and scripts" : "scenes";
             var res = MessageBox.Show(
-                "Replace the dedicated server's stored scenes and scripts with your current local editor state and push it to all connected teammates?",
+                $"Replace the dedicated server's stored {targetDesc} with your current local editor state and push it to all connected teammates?",
                 "Reset Dedicated Server",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
@@ -413,12 +644,27 @@ namespace FlaxCollaborate
             if (res != DialogResult.Yes)
                 return;
 
+            _localGitState = GitHelper.InspectRepo(Globals.ProjectFolder);
             var scenes = SceneSnapshotManager.CaptureLoadedScenes();
-            var scripts = _drafts.BuildFullScriptFilesSnapshot();
-            client.UploadSceneSnapshot(scenes, resetRoom: true);
-            client.UploadScriptManifest(scripts, resetScripts: true);
+            client.UploadSceneSnapshot(
+                scenes,
+                resetRoom: true,
+                gitBranch: _localGitState.Branch,
+                gitCommitSha: _localGitState.CommitSha,
+                updateGitBase: _localGitState.IsGitRepo);
+
+            if (_syncScriptDrafts && _drafts != null)
+            {
+                var scripts = _drafts.BuildFullScriptFilesSnapshot();
+                client.UploadScriptManifest(scripts, resetScripts: true);
+            }
+
+            _lastGitNotice = string.Empty;
+            UpdateGitStatusSummary();
             client.LogActivity("reset the dedicated server state from local Git checkout");
-            Editor.Instance.UI.AddStatusMessage("Uploaded local scenes & scripts to reset Dedicated Server.");
+            Editor.Instance.UI.AddStatusMessage(_syncScriptDrafts
+                ? "Uploaded local scenes & scripts to reset Dedicated Server."
+                : "Uploaded local scenes to reset Dedicated Server.");
         }
 
         private void OnUpdate()
@@ -568,6 +814,7 @@ namespace FlaxCollaborate
             session.Disconnected += OnSessionDisconnected;
             session.LogMessage += OnSessionLogMessage;
             session.Feed.FeedUpdated += OnFeedUpdated;
+            session.GitStateChanged += OnGitStateChanged;
         }
 
         private void DetachSessionEvents(ICollaborateSession session)
@@ -579,6 +826,7 @@ namespace FlaxCollaborate
             session.Disconnected -= OnSessionDisconnected;
             session.LogMessage -= OnSessionLogMessage;
             session.Feed.FeedUpdated -= OnFeedUpdated;
+            session.GitStateChanged -= OnGitStateChanged;
         }
 
         private void OnPacketReceived(Packet packet, int senderId)
@@ -599,24 +847,42 @@ namespace FlaxCollaborate
                     break;
 
                 case ScriptManifestPacket manifest:
-                    _drafts?.HandleManifest(manifest);
+                    if (_syncScriptDrafts)
+                        _drafts?.HandleManifest(manifest);
                     break;
 
                 case ScriptCommittedPacket committed:
-                    _drafts?.HandleCommitted(committed);
+                    if (_syncScriptDrafts)
+                        _drafts?.HandleCommitted(committed);
                     break;
 
                 case ScriptCommitConflictPacket conflict:
-                    _drafts?.HandleConflict(conflict);
-                    Editor.Instance.UI.AddStatusMessage($"Script conflict on {conflict.RelativePath} (Host rev {conflict.HostRevision})");
+                    if (_syncScriptDrafts)
+                    {
+                        _drafts?.HandleConflict(conflict);
+                        Editor.Instance.UI.AddStatusMessage($"Script conflict on {conflict.RelativePath} (Host rev {conflict.HostRevision})");
+                    }
                     break;
 
                 case ScriptPullResponsePacket pullResp:
-                    _drafts?.HandlePullResponse(pullResp);
+                    if (_syncScriptDrafts)
+                        _drafts?.HandlePullResponse(pullResp);
                     break;
 
                 case ScriptDraftStatusPacket draftStatus:
-                    _drafts?.HandleDraftStatus(draftStatus);
+                    if (_syncScriptDrafts)
+                        _drafts?.HandleDraftStatus(draftStatus);
+                    break;
+
+                case GitStatePacket gitState:
+                    if (!string.IsNullOrWhiteSpace(gitState.PublishedBy) &&
+                        !string.Equals(gitState.PublishedBy, _session?.LocalUser?.Name, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(gitState.CommitSha))
+                    {
+                        _lastGitNotice = $"{gitState.PublishedBy} published scene to Git ({GitHelper.ShortenSha(gitState.CommitSha)}): {gitState.CommitMessage}";
+                        Editor.Instance.UI.AddStatusMessage(_lastGitNotice);
+                    }
+                    _ = RefreshGitStatusAsync();
                     break;
 
                 case EditLockDeniedPacket denied:
@@ -631,14 +897,31 @@ namespace FlaxCollaborate
                     if (_session is CollaborateClient seedClient && seedClient.IsRunning)
                     {
                         var scenes = SceneSnapshotManager.CaptureLoadedScenes();
-                        seedClient.UploadSceneSnapshot(scenes, resetRoom: false);
-                        if (seedReq.IsInitialSeed && _drafts != null)
+                        if (seedReq.IsInitialSeed)
                         {
-                            var scripts = _drafts.BuildFullScriptFilesSnapshot();
-                            seedClient.UploadScriptManifest(scripts, resetScripts: true);
+                            GitRepoState gs = GitHelper.InspectRepo(Globals.ProjectFolder);
+                            _localGitState = gs;
+                            seedClient.UploadSceneSnapshot(
+                                scenes,
+                                resetRoom: false,
+                                gitBranch: gs.Branch,
+                                gitCommitSha: gs.CommitSha,
+                                updateGitBase: gs.IsGitRepo);
+                            UpdateGitStatusSummary();
+
+                            if (_syncScriptDrafts && _drafts != null)
+                            {
+                                var scripts = _drafts.BuildFullScriptFilesSnapshot();
+                                seedClient.UploadScriptManifest(scripts, resetScripts: true);
+                            }
                         }
+                        else
+                        {
+                            seedClient.UploadSceneSnapshot(scenes, resetRoom: false);
+                        }
+
                         Editor.Instance.UI.AddStatusMessage(seedReq.IsInitialSeed
-                            ? "Seeded empty Dedicated Server with local scenes & scripts."
+                            ? "Seeded empty Dedicated Server with local scenes."
                             : "Uploaded checkpoint snapshot to Dedicated Server.");
                     }
                     break;
@@ -675,6 +958,82 @@ namespace FlaxCollaborate
         {
             _window?.RefreshSessionState();
             _statusBar?.Refresh();
+        }
+
+        private void OnGitStateChanged()
+        {
+            _ = RefreshGitStatusAsync();
+        }
+
+        private void UpdateGitStatusSummary()
+        {
+            if (_localGitState == null || !_localGitState.IsGitRepo)
+            {
+                _gitStatusText = "Git: Not a Git repository (or git not installed)";
+                _isGitWarning = false;
+                _canGitPull = false;
+                return;
+            }
+
+            if (_session == null || !_session.IsRunning)
+            {
+                _gitStatusText = $"Git: {_localGitState.Branch} @ {_localGitState.ShortSha}";
+                _isGitWarning = false;
+                _canGitPull = false;
+                return;
+            }
+
+            string serverSha = _session.ServerGitCommitSha;
+            string serverBranch = _session.ServerGitBranch;
+            if (string.IsNullOrEmpty(serverSha))
+            {
+                _gitStatusText = $"Git: {_localGitState.Branch} @ {_localGitState.ShortSha} (server unanchored)";
+                _isGitWarning = false;
+                _canGitPull = false;
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(serverBranch) && !string.Equals(serverBranch, _localGitState.Branch, StringComparison.Ordinal))
+            {
+                _gitStatusText = $"Git: Different branch! Server is on '{serverBranch} @ {GitHelper.ShortenSha(serverSha)}', you are on '{_localGitState.Branch} @ {_localGitState.ShortSha}'";
+                _isGitWarning = true;
+                _canGitPull = false;
+                return;
+            }
+
+            switch (_gitRelation)
+            {
+                case GitCommitRelation.Same:
+                    _gitStatusText = $"Git: {_localGitState.Branch} @ {_localGitState.ShortSha} (in sync)";
+                    _isGitWarning = false;
+                    _canGitPull = _missingAssets.Count > 0;
+                    break;
+                case GitCommitRelation.LocalBehind:
+                    _gitStatusText = $"Git: Behind server (yours {_localGitState.ShortSha}, server {GitHelper.ShortenSha(serverSha)}) — click Git Pull";
+                    _isGitWarning = true;
+                    _canGitPull = true;
+                    break;
+                case GitCommitRelation.RemoteCommitMissing:
+                    _gitStatusText = $"Git: Server commit {GitHelper.ShortenSha(serverSha)} not fetched locally — click Git Pull";
+                    _isGitWarning = true;
+                    _canGitPull = true;
+                    break;
+                case GitCommitRelation.LocalAhead:
+                    _gitStatusText = $"Git: Ahead of server (yours {_localGitState.ShortSha}, server {GitHelper.ShortenSha(serverSha)}) — click Reset Server if you pulled offline scene edits";
+                    _isGitWarning = true;
+                    _canGitPull = false;
+                    break;
+                case GitCommitRelation.Diverged:
+                    _gitStatusText = $"Git: Diverged from server (yours {_localGitState.ShortSha}, server {GitHelper.ShortenSha(serverSha)}) — pull/merge in Git";
+                    _isGitWarning = true;
+                    _canGitPull = false;
+                    break;
+                default:
+                    _gitStatusText = $"Git: {_localGitState.Branch} @ {_localGitState.ShortSha} (server {GitHelper.ShortenSha(serverSha)})";
+                    _isGitWarning = false;
+                    _canGitPull = _missingAssets.Count > 0;
+                    break;
+            }
         }
 
         private void OnSceneMutatedRemotely()
@@ -1006,7 +1365,13 @@ namespace FlaxCollaborate
             {
                 string path = CollaborateSettingsStore.GetDefaultFilePath();
                 string fallbackUser = !string.IsNullOrWhiteSpace(Environment.UserName) ? Environment.UserName : "User";
-                _lastConfig = CollaborateSettingsStore.Load(path, Globals.ProjectFolder, fallbackUser, out _rememberPassword);
+                _lastConfig = CollaborateSettingsStore.Load(
+                    path,
+                    Globals.ProjectFolder,
+                    fallbackUser,
+                    out _rememberPassword,
+                    out _syncScriptDrafts,
+                    out _pushAfterPublish);
             }
             catch (Exception ex)
             {
@@ -1022,7 +1387,7 @@ namespace FlaxCollaborate
             try
             {
                 string path = CollaborateSettingsStore.GetDefaultFilePath();
-                CollaborateSettingsStore.Save(path, Globals.ProjectFolder, _lastConfig, _rememberPassword);
+                CollaborateSettingsStore.Save(path, Globals.ProjectFolder, _lastConfig, _rememberPassword, _syncScriptDrafts, _pushAfterPublish);
             }
             catch (Exception ex)
             {

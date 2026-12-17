@@ -473,6 +473,7 @@ namespace FlaxCollaborate.Server
                 }
 
                 bool hasState = _store.HasSceneSnapshot;
+                var (gitBranch, gitCommitSha) = _store.GetGitState();
 
                 // 1. HandshakeResponse
                 await SendDirectAsync(conn, new HandshakeResponsePacket
@@ -483,7 +484,9 @@ namespace FlaxCollaborate.Server
                     HostName = "Dedicated Server",
                     ProtocolVersion = ProtocolConstants.ProtocolVersion,
                     IsDedicatedServer = true,
-                    ServerHasState = hasState
+                    ServerHasState = hasState,
+                    GitBranch = gitBranch,
+                    GitCommitSha = gitCommitSha
                 }, ct).ConfigureAwait(false);
 
                 // 2. UsersList + active EditLockStates
@@ -688,7 +691,9 @@ namespace FlaxCollaborate.Server
                     string uploaderName = GetUserName(client.UserId);
                     if (upload.ResetRoom || !_store.HasSceneSnapshot)
                     {
-                        long seq = _store.SaveSnapshotAndResetJournal(upload.Scenes, uploaderName);
+                        string branch = upload.UpdateGitBase ? (upload.GitBranch ?? string.Empty) : null;
+                        string sha = upload.UpdateGitBase ? (upload.GitCommitSha ?? string.Empty) : null;
+                        long seq = _store.SaveSnapshotAndResetJournal(upload.Scenes, uploaderName, branch, sha);
                         lock (_stateLock)
                             _userChecksums.Clear();
 
@@ -713,12 +718,36 @@ namespace FlaxCollaborate.Server
                                 ExpectedSequence = seq
                             });
                         }
+
+                        if (upload.UpdateGitBase && (!string.IsNullOrEmpty(upload.GitBranch) || !string.IsNullOrEmpty(upload.GitCommitSha)))
+                        {
+                            Broadcast(new GitStatePacket
+                            {
+                                SenderId = 0,
+                                Branch = upload.GitBranch ?? string.Empty,
+                                CommitSha = upload.GitCommitSha ?? string.Empty,
+                                PublishedBy = uploaderName,
+                                CommitMessage = upload.ResetRoom ? "Room reset" : "Room seeded",
+                                TimestampUtcTicks = DateTime.UtcNow.Ticks
+                            });
+                        }
                     }
                     else
                     {
-                        _store.CompactSnapshotAtSequence(upload.Scenes, upload.BaseSequence, uploaderName);
+                        _store.CompactSnapshotAtSequence(upload.Scenes, upload.BaseSequence, uploaderName, upload.UpdateGitBase, upload.GitBranch, upload.GitCommitSha);
                         EmitLog($"Compacted scene snapshot ({upload.Scenes?.Count ?? 0} scenes) at baseSeq={upload.BaseSequence} from '{uploaderName}'.");
                     }
+                    break;
+                }
+
+                case GitStatePacket gitState:
+                {
+                    string publisher = GetUserName(client.UserId);
+                    _store.UpdateGitState(gitState.Branch, gitState.CommitSha, publisher, gitState.CommitMessage);
+                    gitState.SenderId = 0;
+                    gitState.PublishedBy = publisher;
+                    Broadcast(gitState);
+                    EmitLog($"Git state updated by '{publisher}': {gitState.Branch} @ {gitState.CommitSha}");
                     break;
                 }
 

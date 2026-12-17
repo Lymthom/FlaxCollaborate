@@ -20,5 +20,6 @@ public class FlaxCollaborateEditor : GameEditorModule
         options.ScriptingAPI.SystemReferences.Add("System.Security.Cryptography");
         options.ScriptingAPI.SystemReferences.Add("System.IO.FileSystem.Watcher");
         options.ScriptingAPI.SystemReferences.Add("System.Text.Json");
+        options.ScriptingAPI.SystemReferences.Add("System.Text.Encoding.Extensions");
     }
 }

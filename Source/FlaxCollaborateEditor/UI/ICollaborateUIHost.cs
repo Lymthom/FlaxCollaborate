@@ -21,8 +21,38 @@ namespace FlaxCollaborate.UI
         /// <summary>Gets a value indicating whether the room password is saved locally.</summary>
         bool RememberPassword { get; }
 
-        /// <summary>Saves connection settings locally (optionally debounced).</summary>
-        void SaveSettings(SessionConfig config, bool rememberPassword, bool immediate = true);
+        /// <summary>Gets a value indicating whether live C# script draft synchronization is enabled.</summary>
+        bool SyncScriptDrafts { get; }
+
+        /// <summary>Gets a value indicating whether Publish Scene runs git push after committing.</summary>
+        bool PushAfterPublish { get; }
+
+        /// <summary>Gets a human-readable summary of local vs. server Git state.</summary>
+        string GitStatusText { get; }
+
+        /// <summary>Gets a value indicating whether local Git state differs from or is behind the server.</summary>
+        bool IsGitWarning { get; }
+
+        /// <summary>Gets a value indicating whether the current project is inside a Git repository.</summary>
+        bool IsGitRepo { get; }
+
+        /// <summary>Gets a value indicating whether a Git pull action is recommended or available.</summary>
+        bool CanGitPull { get; }
+
+        /// <summary>Gets the latest remote Git publish notification message, if any.</summary>
+        string LastGitNotice { get; }
+
+        /// <summary>Saves connection and workflow settings locally (optionally debounced).</summary>
+        void SaveSettings(SessionConfig config, bool rememberPassword, bool syncScriptDrafts, bool pushAfterPublish, bool immediate = true);
+
+        /// <summary>Re-inspects local Git state and compares it against the server's scene base commit.</summary>
+        System.Threading.Tasks.Task RefreshGitStatusAsync();
+
+        /// <summary>Saves open scenes, commits only scene files to Git, optionally pushes, and notifies teammates.</summary>
+        System.Threading.Tasks.Task<(bool ok, string message)> PublishSceneToGitAsync(string commitMessage, bool push);
+
+        /// <summary>Fast-forward pulls from Git (discarding local disk copies of open scenes if confirmed).</summary>
+        System.Threading.Tasks.Task<(bool ok, string message)> PullFromGitAsync();
 
         /// <summary>Gets the script draft manager for Team Create script synchronization.</summary>
         ScriptDraftManager Drafts { get; }

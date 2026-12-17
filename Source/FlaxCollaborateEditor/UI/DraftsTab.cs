@@ -134,6 +134,18 @@ namespace FlaxCollaborate.UI
             var drafts = _host.Drafts;
             var connected = _host.IsConnected;
 
+            if (!_host.SyncScriptDrafts)
+            {
+                _refreshButton.Enabled = false;
+                _commitAllButton.Enabled = false;
+                _pullAllButton.Enabled = false;
+                _emptyLabel.Wrapping = TextWrapping.WrapWords;
+                _emptyLabel.AutoHeight = true;
+                _emptyLabel.Text = "Script draft sync is off — C# scripts stay managed by your normal Git workflow.\nTo share drafts live, disconnect and enable 'Sync script drafts' in the Session tab.";
+                _emptyLabel.Visible = true;
+                return;
+            }
+
             _refreshButton.Enabled = !_isBusy && drafts != null;
             _commitAllButton.Enabled = !_isBusy && connected && drafts != null;
             _pullAllButton.Enabled = !_isBusy && connected && drafts != null;

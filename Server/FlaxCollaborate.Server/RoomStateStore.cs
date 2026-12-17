@@ -21,6 +21,10 @@ namespace FlaxCollaborate.Server
             public int JournalCount { get; set; }
             public long SnapshotSequence { get; set; }
             public long CurrentSequence { get; set; }
+            public string GitBranch { get; set; } = string.Empty;
+            public string GitCommitSha { get; set; } = string.Empty;
+            public string LastPublishedBy { get; set; } = string.Empty;
+            public string LastPublishMessage { get; set; } = string.Empty;
         }
 
         private sealed class JournalEntry
@@ -324,7 +328,29 @@ namespace FlaxCollaborate.Server
             }
         }
 
-        public long SaveSnapshotAndResetJournal(List<SceneEntryDto> scenes, string seededBy)
+        public (string Branch, string CommitSha) GetGitState()
+        {
+            lock (_lock)
+                return (_meta.GitBranch ?? string.Empty, _meta.GitCommitSha ?? string.Empty);
+        }
+
+        public void UpdateGitState(string branch, string commitSha, string publishedBy = null, string commitMessage = null)
+        {
+            lock (_lock)
+            {
+                EnsureDirectories();
+                _meta.GitBranch = branch ?? string.Empty;
+                _meta.GitCommitSha = commitSha ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(publishedBy))
+                    _meta.LastPublishedBy = publishedBy;
+                if (commitMessage != null)
+                    _meta.LastPublishMessage = commitMessage;
+                _meta.LastUpdatedUtc = DateTime.UtcNow;
+                SaveMetaInternal();
+            }
+        }
+
+        public long SaveSnapshotAndResetJournal(List<SceneEntryDto> scenes, string seededBy, string gitBranch = null, string gitCommitSha = null)
         {
             lock (_lock)
             {
@@ -341,6 +367,10 @@ namespace FlaxCollaborate.Server
                 _meta.LastUpdatedUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(seededBy))
                     _meta.SeededBy = seededBy;
+                if (gitBranch != null)
+                    _meta.GitBranch = gitBranch;
+                if (gitCommitSha != null)
+                    _meta.GitCommitSha = gitCommitSha;
                 _meta.SnapshotCount = _scenes.Count;
                 _meta.JournalCount = 0;
                 _meta.SnapshotSequence = _snapshotSequence;
@@ -351,7 +381,7 @@ namespace FlaxCollaborate.Server
             }
         }
 
-        public void CompactSnapshotAtSequence(List<SceneEntryDto> scenes, long baseSequence, string seededBy)
+        public void CompactSnapshotAtSequence(List<SceneEntryDto> scenes, long baseSequence, string seededBy, bool updateGitBase = false, string gitBranch = null, string gitCommitSha = null)
         {
             lock (_lock)
             {
@@ -366,6 +396,11 @@ namespace FlaxCollaborate.Server
                 _meta.LastUpdatedUtc = DateTime.UtcNow;
                 if (!string.IsNullOrWhiteSpace(seededBy))
                     _meta.SeededBy = seededBy;
+                if (updateGitBase)
+                {
+                    _meta.GitBranch = gitBranch ?? string.Empty;
+                    _meta.GitCommitSha = gitCommitSha ?? string.Empty;
+                }
                 _meta.SnapshotCount = _scenes.Count;
                 _meta.JournalCount = _journalEntries.Count;
                 _meta.SnapshotSequence = _snapshotSequence;

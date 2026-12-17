@@ -12,6 +12,7 @@ namespace FlaxCollaborate.UI
     /// </summary>
     public sealed class CollaborateWindow : EditorWindow
     {
+        private readonly ICollaborateUIHost _host;
         private readonly SessionTab _sessionTab;
         private readonly CollaboratorsTab _collaboratorsTab;
         private readonly DraftsTab _draftsTab;
@@ -28,8 +29,7 @@ namespace FlaxCollaborate.UI
         public CollaborateWindow(Editor editor, ICollaborateUIHost host)
             : base(editor, hideOnClose: true, scrollBars: ScrollBars.None)
         {
-            if (host == null)
-                throw new ArgumentNullException(nameof(host));
+            _host = host ?? throw new ArgumentNullException(nameof(host));
 
             Title = "Team Create";
             Icon = editor.Icons.Globe32;
@@ -65,6 +65,8 @@ namespace FlaxCollaborate.UI
         protected override void OnShow()
         {
             base.OnShow();
+            if (_host.IsConnected)
+                _ = _host.RefreshGitStatusAsync();
             RefreshAll();
         }
 
