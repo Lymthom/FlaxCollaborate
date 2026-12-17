@@ -27,6 +27,7 @@ namespace FlaxCollaborate.UI
         private readonly TextBox _hostIpBox;
         private readonly IntValueBox _portBox;
         private readonly TextBox _passwordBox;
+        private readonly CheckBox _rememberPasswordBox;
         private readonly Button _hostButton;
         private readonly Button _joinButton;
         private readonly Label _statusLabel;
@@ -45,6 +46,7 @@ namespace FlaxCollaborate.UI
 
         private bool _isConnecting;
         private bool _wasReconnecting;
+        private bool _hasUnsavedEdits;
 
         /// <summary>
         /// Initializes a new <see cref="SessionTab"/>.
@@ -121,6 +123,54 @@ namespace FlaxCollaborate.UI
                 Height = 22
             };
             AddLabeledRow(_connectPanel, "Password", _passwordBox);
+
+            var rememberRow = new HorizontalPanel
+            {
+                AnchorPreset = AnchorPresets.HorizontalStretchTop,
+                Pivot = Float2.Zero,
+                Height = 22,
+                AutoSize = false,
+                ControlChildSize = false,
+                Spacing = 8,
+                Parent = _connectPanel
+            };
+
+            _ = new Label
+            {
+                Text = string.Empty,
+                Width = 85,
+                Height = 22,
+                Parent = rememberRow
+            };
+
+            _rememberPasswordBox = new CheckBox(0, 3, _host.RememberPassword, 16)
+            {
+                TooltipText = "Save the room password locally on this machine (outside the Git repository)",
+                Parent = rememberRow
+            };
+
+            _ = new Label
+            {
+                Text = "Remember password",
+                Width = 200,
+                Height = 22,
+                HorizontalAlignment = TextAlignment.Near,
+                VerticalAlignment = TextAlignment.Center,
+                TooltipText = "Save the room password locally on this machine (outside the Git repository)",
+                Parent = rememberRow
+            };
+
+            _usernameBox.TextChanged += () => _hasUnsavedEdits = true;
+            _usernameBox.EditEnd += () => SaveDraftSettings(immediate: true);
+            _hostIpBox.TextChanged += () => _hasUnsavedEdits = true;
+            _hostIpBox.EditEnd += () => SaveDraftSettings(immediate: true);
+            _passwordBox.TextChanged += () => _hasUnsavedEdits = true;
+            _passwordBox.EditEnd += () => SaveDraftSettings(immediate: true);
+            _portBox.ValueChanged += () => _hasUnsavedEdits = true;
+            _portBox.EditEnd += () => SaveDraftSettings(immediate: true);
+            _portBox.SlidingEnd += () => SaveDraftSettings(immediate: true);
+            _colorBox.ValueChanged += () => SaveDraftSettings(immediate: false);
+            _rememberPasswordBox.StateChanged += _ => SaveDraftSettings(immediate: true);
 
             var actionRow = new HorizontalPanel
             {
@@ -402,6 +452,21 @@ namespace FlaxCollaborate.UI
             _resetServerButton.Visible = _host.IsConnectedToDedicatedServer;
         }
 
+        /// <summary>
+        /// Flushes any uncommitted connection form edits to disk.
+        /// </summary>
+        public void FlushSettings()
+        {
+            if (_hasUnsavedEdits)
+                SaveDraftSettings(immediate: true);
+        }
+
+        private void SaveDraftSettings(bool immediate)
+        {
+            _hasUnsavedEdits = false;
+            _host.SaveSettings(BuildConfig(), _rememberPasswordBox.Checked, immediate);
+        }
+
         private SessionConfig BuildConfig()
         {
             var username = string.IsNullOrWhiteSpace(_usernameBox.Text)
@@ -436,6 +501,8 @@ namespace FlaxCollaborate.UI
             try
             {
                 var config = BuildConfig();
+                _hasUnsavedEdits = false;
+                _host.SaveSettings(config, _rememberPasswordBox.Checked, immediate: true);
                 var result = isHost
                     ? await _host.StartHostAsync(config)
                     : await _host.JoinAsync(config);

@@ -18,6 +18,12 @@ namespace FlaxCollaborate.UI
         /// <summary>Gets the last used session configuration.</summary>
         SessionConfig LastConfig { get; }
 
+        /// <summary>Gets a value indicating whether the room password is saved locally.</summary>
+        bool RememberPassword { get; }
+
+        /// <summary>Saves connection settings locally (optionally debounced).</summary>
+        void SaveSettings(SessionConfig config, bool rememberPassword, bool immediate = true);
+
         /// <summary>Gets the script draft manager for Team Create script synchronization.</summary>
         ScriptDraftManager Drafts { get; }
 

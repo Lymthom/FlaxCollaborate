@@ -24,6 +24,7 @@ namespace FlaxCollaborate
         private const float StatusRefreshIntervalSeconds = 1.0f;
         private const float ChecksumIntervalSeconds = 12.0f;
         private const float MissingAssetScanDebounceSeconds = 1.0f;
+        private const float SettingsSaveDebounceSeconds = 0.25f;
         private static readonly int[] ReconnectBackoffSeconds = { 2, 4, 8, 15, 15 };
 
         private readonly Dictionary<int, PeerSelectionOutline> _peerOutlines = new Dictionary<int, PeerSelectionOutline>();
@@ -54,6 +55,9 @@ namespace FlaxCollaborate
         private bool _isReconnecting;
         private int _reconnectAttempt;
         private bool _isDisposing;
+        private bool _rememberPassword = true;
+        private bool _settingsSaveDirty;
+        private float _settingsSaveTimer;
 
         /// <summary>Gets the active plugin instance.</summary>
         public static CollaboratePlugin Instance { get; private set; }
@@ -63,6 +67,9 @@ namespace FlaxCollaborate
 
         /// <inheritdoc />
         public SessionConfig LastConfig => _lastConfig;
+
+        /// <inheritdoc />
+        public bool RememberPassword => _rememberPassword;
 
         /// <inheritdoc />
         public ScriptDraftManager Drafts => _drafts;
@@ -112,6 +119,7 @@ namespace FlaxCollaborate
             base.InitializeEditor();
             Instance = this;
             _isDisposing = false;
+            LoadSavedSettings();
 
             _cameraRenderer = new PeerCameraRenderer();
             _cameraRenderer.Initialize();
@@ -143,7 +151,17 @@ namespace FlaxCollaborate
         public override void DeinitializeEditor()
         {
             _isDisposing = true;
+            if (_window != null && !IsConnected && !_isReconnecting)
+                _window.FlushSettings();
+
             CancelReconnect();
+
+            if (_settingsSaveDirty)
+            {
+                _settingsSaveDirty = false;
+                _settingsSaveTimer = 0.0f;
+                PersistSettingsNow();
+            }
 
             Scripting.Update -= OnUpdate;
             ScriptsBuilder.ScriptsReloadBegin -= OnScriptsReloadBegin;
@@ -225,6 +243,28 @@ namespace FlaxCollaborate
         }
 
         /// <inheritdoc />
+        public void SaveSettings(SessionConfig config, bool rememberPassword, bool immediate = true)
+        {
+            if (config == null)
+                return;
+
+            _lastConfig = CloneConfig(config);
+            _rememberPassword = rememberPassword;
+
+            if (immediate)
+            {
+                _settingsSaveDirty = false;
+                _settingsSaveTimer = 0.0f;
+                PersistSettingsNow();
+            }
+            else
+            {
+                _settingsSaveDirty = true;
+                _settingsSaveTimer = 0.0f;
+            }
+        }
+
+        /// <inheritdoc />
         public async Task<(bool ok, string error)> StartHostAsync(SessionConfig config)
         {
             if (config == null)
@@ -234,6 +274,9 @@ namespace FlaxCollaborate
             _manualDisconnect = false;
             TearDownSession(saveReconnectState: false);
             _lastConfig = CloneConfig(config);
+            _settingsSaveDirty = false;
+            _settingsSaveTimer = 0.0f;
+            PersistSettingsNow();
 
             var server = new CollaborateServer(DispatchToMainThread)
             {
@@ -290,6 +333,9 @@ namespace FlaxCollaborate
         {
             TearDownSession(saveReconnectState: false);
             _lastConfig = CloneConfig(config);
+            _settingsSaveDirty = false;
+            _settingsSaveTimer = 0.0f;
+            PersistSettingsNow();
 
             var client = new CollaborateClient(DispatchToMainThread);
             AttachSessionEvents(client);
@@ -380,6 +426,17 @@ namespace FlaxCollaborate
             float dt = Time.UnscaledDeltaTime;
             _cameraRenderer?.Update(dt, sendLocalPose: IsConnected);
             _cameraFollow?.Update(dt);
+
+            if (_settingsSaveDirty)
+            {
+                _settingsSaveTimer += dt;
+                if (_settingsSaveTimer >= SettingsSaveDebounceSeconds)
+                {
+                    _settingsSaveDirty = false;
+                    _settingsSaveTimer = 0.0f;
+                    PersistSettingsNow();
+                }
+            }
 
             _statusRefreshTimer += dt;
             if (_statusRefreshTimer >= StatusRefreshIntervalSeconds)
@@ -941,6 +998,36 @@ namespace FlaxCollaborate
             if (action == null)
                 return;
             Scripting.InvokeOnUpdate(action);
+        }
+
+        private void LoadSavedSettings()
+        {
+            try
+            {
+                string path = CollaborateSettingsStore.GetDefaultFilePath();
+                string fallbackUser = !string.IsNullOrWhiteSpace(Environment.UserName) ? Environment.UserName : "User";
+                _lastConfig = CollaborateSettingsStore.Load(path, Globals.ProjectFolder, fallbackUser, out _rememberPassword);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[FlaxCollaborate] Failed to load saved settings: {ex.Message}");
+            }
+        }
+
+        private void PersistSettingsNow()
+        {
+            if (_lastConfig == null)
+                return;
+
+            try
+            {
+                string path = CollaborateSettingsStore.GetDefaultFilePath();
+                CollaborateSettingsStore.Save(path, Globals.ProjectFolder, _lastConfig, _rememberPassword);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[FlaxCollaborate] Failed to save settings: {ex.Message}");
+            }
         }
 
         private static SessionConfig CloneConfig(SessionConfig cfg)

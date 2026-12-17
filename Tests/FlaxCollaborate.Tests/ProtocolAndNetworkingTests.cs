@@ -39,6 +39,7 @@ namespace FlaxCollaborate.Tests
             await RunTestAsync("DedicatedServer_DriftDetection_DetectsMismatchAndRecovery", DedicatedServer_DriftDetection_DetectsMismatchAndRecoveryAsync);
             await RunTestAsync("DedicatedServer_MultiClientChaosConvergence", DedicatedServer_MultiClientChaosConvergenceAsync, timeoutSeconds: 30);
             await RunTestAsync("DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplay", DedicatedServer_PropertiesAndTerrainPatch_JournalAndReplayAsync, timeoutSeconds: 20);
+            await RunTestAsync("SettingsStore_SaveLoad_PerProject_RememberPassword_And_CorruptRecovery", SettingsStore_SaveLoad_PerProject_RememberPassword_And_CorruptRecoveryAsync);
 
             Console.WriteLine();
             Console.WriteLine($"Tests completed: {_passed} passed, {_failed} failed.");
@@ -1937,6 +1938,99 @@ namespace FlaxCollaborate.Tests
                 server2.Stop();
                 DeleteTempDataDir(dataDir);
             }
+        }
+
+        private static Task SettingsStore_SaveLoad_PerProject_RememberPassword_And_CorruptRecoveryAsync()
+        {
+            string tempDir = CreateTempDataDir();
+            string settingsPath = Path.Combine(tempDir, "nested", "settings.json");
+
+            try
+            {
+                string projA = Path.Combine(tempDir, "ProjectA");
+                string projB = Path.Combine(tempDir, "ProjectB");
+                string projC = Path.Combine(tempDir, "ProjectC");
+
+                // 1. Missing file returns defaults
+                var def = CollaborateSettingsStore.Load(settingsPath, projA, "FallbackUser", out bool rememberDef);
+                Assert(rememberDef, "Default rememberPassword should be true");
+                Assert(def.Username == "FallbackUser" && def.Host == "127.0.0.1" && def.Port == 25874 && def.Password == string.Empty, "Default loaded settings mismatch");
+
+                // 2. Save Project A with RememberPassword = true and load with trailing separator / different casing
+                var cfgA = new SessionConfig
+                {
+                    Username = "Alice",
+                    Host = "10.0.0.5",
+                    Port = 26000,
+                    Color = new NetColor(0.2f, 0.4f, 0.8f, 0.9f),
+                    Password = "s3cr3t"
+                };
+                CollaborateSettingsStore.Save(settingsPath, projA, cfgA, rememberPassword: true);
+
+                string projAVariant = projA + Path.DirectorySeparatorChar;
+                if (OperatingSystem.IsWindows())
+                    projAVariant = projAVariant.ToUpperInvariant();
+
+                var loadedA = CollaborateSettingsStore.Load(settingsPath, projAVariant, "FallbackUser", out bool rememberA);
+                Assert(rememberA, "Project A rememberPassword should be true");
+                Assert(loadedA.Username == "Alice" && loadedA.Host == "10.0.0.5" && loadedA.Port == 26000 && loadedA.Password == "s3cr3t", "Project A settings mismatch");
+                Assert(Math.Abs(loadedA.Color.R - 0.2f) < 0.001f && Math.Abs(loadedA.Color.G - 0.4f) < 0.001f && Math.Abs(loadedA.Color.B - 0.8f) < 0.001f && Math.Abs(loadedA.Color.A - 0.9f) < 0.001f, "Project A color mismatch");
+
+                // 3. Save Project B with RememberPassword = false and verify password is not written while Project A remains intact
+                var cfgB = new SessionConfig
+                {
+                    Username = "Bob",
+                    Host = "192.168.1.9",
+                    Port = 25875,
+                    Color = new NetColor(0.9f, 0.3f, 0.1f, 1.0f),
+                    Password = "topsecret"
+                };
+                CollaborateSettingsStore.Save(settingsPath, projB, cfgB, rememberPassword: false);
+
+                string rawAfterB = File.ReadAllText(settingsPath);
+                Assert(!rawAfterB.Contains("topsecret", StringComparison.Ordinal), "Unremembered password must not be persisted to disk");
+
+                var loadedB = CollaborateSettingsStore.Load(settingsPath, projB, "FallbackUser", out bool rememberB);
+                Assert(!rememberB && loadedB.Password == string.Empty && loadedB.Username == "Bob" && loadedB.Host == "192.168.1.9" && loadedB.Port == 25875, "Project B settings mismatch");
+
+                var loadedAAgain = CollaborateSettingsStore.Load(settingsPath, projA, "FallbackUser", out bool rememberAAgain);
+                Assert(rememberAAgain && loadedAAgain.Username == "Alice" && loadedAAgain.Password == "s3cr3t", "Project A should remain intact after saving Project B");
+
+                // 4. Re-save Project A with RememberPassword = false and verify old password is removed from disk
+                CollaborateSettingsStore.Save(settingsPath, projA, cfgA, rememberPassword: false);
+                string rawAfterAClear = File.ReadAllText(settingsPath);
+                Assert(!rawAfterAClear.Contains("s3cr3t", StringComparison.Ordinal), "Cleared password must be removed from disk");
+                var loadedACleared = CollaborateSettingsStore.Load(settingsPath, projA, "FallbackUser", out bool rememberACleared);
+                Assert(!rememberACleared && loadedACleared.Password == string.Empty, "Cleared Project A password should load as empty");
+
+                // 5. Unknown Project C falls back to Last (most recently saved Project A settings)
+                var loadedC = CollaborateSettingsStore.Load(settingsPath, projC, "FallbackUser", out bool rememberC);
+                Assert(!rememberC && loadedC.Username == "Alice" && loadedC.Host == "10.0.0.5" && loadedC.Port == 26000 && loadedC.Password == string.Empty, "Unknown project should fall back to Last entry");
+
+                // 6. Sanitization of invalid values and corrupt JSON recovery
+                var invalidCfg = new SessionConfig
+                {
+                    Username = "   ",
+                    Host = "  ",
+                    Port = 99999,
+                    Color = new NetColor(float.NaN, -1.0f, 2.0f, 0.0f),
+                    Password = "pw"
+                };
+                CollaborateSettingsStore.Save(settingsPath, projC, invalidCfg, rememberPassword: true);
+                var sanitizedC = CollaborateSettingsStore.Load(settingsPath, projC, "FallbackUser", out bool rememberSanitized);
+                Assert(rememberSanitized && sanitizedC.Username == "User" && sanitizedC.Host == "127.0.0.1" && sanitizedC.Port == 25874, "Invalid string/port sanitization mismatch");
+                Assert(sanitizedC.Color.R >= 0.0f && sanitizedC.Color.R <= 1.0f && sanitizedC.Color.G == 0.0f && sanitizedC.Color.B == 1.0f && sanitizedC.Color.A == 1.0f, "Invalid color sanitization mismatch");
+
+                File.WriteAllText(settingsPath, "{not json");
+                var corruptFallback = CollaborateSettingsStore.Load(settingsPath, projA, "SafeUser", out bool rememberCorrupt);
+                Assert(rememberCorrupt && corruptFallback.Username == "SafeUser" && corruptFallback.Host == "127.0.0.1" && corruptFallback.Port == 25874 && corruptFallback.Password == string.Empty, "Corrupt JSON recovery failed");
+            }
+            finally
+            {
+                DeleteTempDataDir(tempDir);
+            }
+
+            return Task.CompletedTask;
         }
 
         private sealed class ChaosActor

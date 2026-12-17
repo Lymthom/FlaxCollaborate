@@ -101,6 +101,12 @@ namespace FlaxCollaborate.UI
             _dirtyFeed = true;
         }
 
+        /// <summary>Flushes any uncommitted connection settings edits in the Session tab.</summary>
+        public void FlushSettings()
+        {
+            _sessionTab?.FlushSettings();
+        }
+
         /// <inheritdoc />
         public override void OnUpdate()
         {
